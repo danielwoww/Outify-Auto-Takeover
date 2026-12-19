@@ -1,72 +1,45 @@
-# Outify Auto Takeover — builder handoff
+# Outify Auto Takeover
 
-## Goal
-When driving with Android Auto, Spotify grabs the active Spotify Connect device as soon as the car connects.
-We want the Outify-based app (Karaoke mod / Nightcore mod) to take playback over from the Android Auto player list,
-without touching the Spotify app.
+A separate Android app, and the only one you pick in Android Auto, that switches Spotify playback
+between Spotify Connect devices: the Outify mods (Karaoke, Nightcore) and anything else in the list
+(the Spotify app, speakers). It wakes a mod that isn't running and lets it take playback over.
 
-## Approach (agreed)
-1. The Outify mods already appear as a media app in Android Auto (MediaBrowserService / MediaSession).
-2. Hook `onPlay` / `onPrepare` (and when the app is picked in Android Auto) in the media session callback.
-3. On that hook:
-   - `GET https://api.spotify.com/v1/me/player/devices`
-   - find our own Outify device **by name** (never hardcode the device id — it changes per session)
-   - `PUT https://api.spotify.com/v1/me/player` with `{"device_ids":[id],"play":true}`
-   - Spotify may grab control back right after connect: retry the transfer once after ~2–3 s.
-4. Add a browse item "Take over from Spotify" at the root of the media tree for when it's already playing elsewhere.
-5. Needs Spotify Premium + scope `user-modify-playback-state` and `user-read-playback-state`.
-   Check whether Outify's existing auth (librespot) can hand out a Web API token with those scopes; reuse it if so.
+## Why a separate app
+- With the takeover built into each mod, Android Auto would show every mod as its own player.
+- One app gives one player screen that steers whichever device is playing.
+
+## What we know (from the code and from testing)
+- A mod starts its Connect device as soon as its process starts (`OutifyApplication.onCreate` → `SpircController.start()`).
+  Connecting to its exported media session (`PlaybackService`) from another app starts that process, which is how it gets woken.
+- Picking a sleeping mod in another device picker fails: the mod's Connect device only exists while its process runs.
+- Picking the Karaoke device from the Nightcore picker failed with
+  `Connect transfer failed: librespot error: invalid state: there's no active playback to transfer`.
+  A transfer needs an active Spotify session. When nothing is playing, the target has to *load* something (last context / liked songs) instead of transferring.
+- The mods already have the pieces: device roster (`SpClient.getDevices()`), transfer to any device
+  (`SpClient.transferPlaybackDevice`) and pull-to-self (`Spirc.transfer()`). They have no Web API fallback by design.
+
+## Plan
+1. **This app**: a Media3 `MediaLibraryService` declared for Android Auto.
+   - Browse root: **Devices**. It lists the Connect devices plus the installed Outify mods, including sleeping ones,
+     found by package query.
+   - Tap a mod: bind its media session (wakes it) → send `take_over_playback` → the mod waits for Connect, then transfers to itself.
+     If there's nothing to transfer, it loads and plays.
+   - Tap another device: ask an awake mod to transfer playback there.
+   - The player screen mirrors the session of the mod that's playing (forwards play/pause/next/prev and metadata).
+2. **Small change in each mod**: accept custom commands from this app only (check the caller package/signature):
+   `take_over_playback`, `get_devices`, `transfer_to(deviceId)`. No Android Auto UI in the mods.
+3. Open question: whether the mods can be hidden from Android Auto while still offering media controls to the system and Bluetooth.
+   To be checked in the car.
+
+Device list source (to confirm): from the mods (recommended, no Spotify developer app) or from the Spotify Web API (needs its own developer app and login).
+
+## History
+The first attempt, the takeover built into the Karaoke mod, is on branch `mod-patch-karaoke`.
+It is also on the local branch `feature/android-auto-takeover` in `C:\Projects\Karaokify`, which is not pushed.
+Parts of it are reusable for step 2, such as `TakeoverRunner` (wait for ready → transfer → retry once if Spotify grabs it back).
 
 ## Reference code (on this PC, C:\Projects)
-- Outify (upstream, Spotify/librespot logic): https://github.com/iTomKo/Outify  (remote `upstream` in Karaokify)
+- Outify upstream: https://github.com/iTomKo/Outify
 - Karaoke mod: C:\Projects\Karaokify — https://github.com/danielwoww/Outify-Karaoke-Mod
 - Nightcore mod: C:\Projects\Outify-Nightcore-Mod — https://github.com/danielwoww/Outify-Nightcore-Mod
-- Earlier Android Auto experiments: C:\Projects\AA (aanext, spike, TESTING_*.md)
-
-## First steps for the builder
-- Find the MediaBrowserService / MediaSession code in Karaokify and how it registers with Android Auto.
-- Find where Outify gets its Spotify token and device name.
-- Implement the takeover in a way both mods can share (small module or patch).
-- Test on phone + Android Auto (Desktop Head Unit is fine to start).
-
-## GitHub
-No remote yet. Create it yourself as a **private** repo:
-`gh repo create danielwoww/Outify-Auto-Takeover --private --source . --push`
-
-## Status (2026-12-19)
-Built for the **Karaoke mod**. It is on the local branch `feature/android-auto-takeover` in `C:\Projects\Karaokify`, **not pushed**.
-`assembleDebug` passes and the 8 unit tests pass. It has **not been tested on a phone or in Android Auto yet**: see `TESTING.md`.
-
-What's in this repo:
-- `patches/` — the full change against Karaokify `master` (`git am patches/*.patch`)
-- `shared/cc/tomko/outify/auto/` — the two shared files (`TakeoverRunner.kt`, `AutoTakeover.kt`) plus the unit test
-- `TESTING.md` — test cases for phone + Desktop Head Unit
-
-### Findings that changed the plan
-- **Android Auto listing.** The mods already show up in Android Auto (confirmed by the owner). The manifest had no
-  `com.google.android.gms.car.application` entry, which is the documented way to declare a car media app. The patch adds it,
-  with `res/xml/automotive_app_desc.xml`, to be safe on other AA versions. Sideloaded builds may need AA's *Unknown sources* setting.
-- **No Web API calls.** The handoff planned `GET /v1/me/player/devices` + `PUT /v1/me/player`.
-  The mods already run their own librespot Spotify Connect device, and `Spirc.transfer()` moves the session to it by its live device id.
-  So no OAuth scopes, token or name lookup is needed. Outify deliberately has no Web API fallback (`ConnectDevicesClient`).
-  This still needs Premium.
-- **Browse-item taps never reached the app.** Media3 1.10.1 drops "play from media id" unless the player offers `COMMAND_SET_MEDIA_ITEM`.
-  The patch adds that command with a no-op `handleSetMediaItems`. The queue is still owned by Connect.
-- While Spotify plays elsewhere, the mod mirrors it as a remote, so AA's Play would normally just resume Spotify.
-
-### What the patch does
-1. **Take over from Spotify**: a folder at the top of the AA browse root (AA only shows browsable items there) holding a playable **Play here** item, and a session button (sync icon) shown while another device owns playback.
-2. **Play from Android Auto** while another device owns playback and is paused: takes over instead of resuming that device.
-   A Pause still pauses Spotify. There is a setting for this: *Settings → Playback → Take over from Android Auto* (on by default).
-3. **Playback resumption from AA** (car start): restarts Connect, then takes over.
-4. **Takeover sequence** (`TakeoverRunner`): wait for Connect to be ready → transfer → wait until active → play.
-   After 2.5 s, if Spotify grabbed it back, transfer once more. That is at most 2 transfers per run, and overlapping requests are merged.
-
-It does not trigger on AA merely binding or browsing (`onConnect` / `onGetLibraryRoot`), because AA can bind media apps without the user picking them.
-
-### Next
-- Test on a phone + DHU/car (`TESTING.md`), then push the branch and open a PR on Outify-Karaoke-Mod.
-- Port to the Nightcore mod. The patch conflicts there in `Player.kt`, `MediaLibrarySessionCallback.kt` and `strings.xml`.
-  Apply by hand, or with `git apply --3way` after a fetch.
-  Nightcore's working tree is on `fix/playback-buffer-handling` with untracked files: use a separate worktree.
-- Tapping normal tracks in the AA browse tree still does nothing (as before). That is a separate feature.
+- Earlier Android Auto experiments: C:\Projects\AA
