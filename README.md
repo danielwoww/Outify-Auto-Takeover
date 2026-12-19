@@ -28,3 +28,7 @@ without touching the Spotify app.
 - Find where Outify gets its Spotify token and device name.
 - Implement the takeover in a way both mods can share (small module or patch).
 - Test on phone + Android Auto (Desktop Head Unit is fine to start).
+
+## GitHub
+No remote yet. Create it yourself as a **private** repo:
+`gh repo create danielwoww/Outify-Auto-Takeover --private --source . --push`
