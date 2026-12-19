@@ -34,17 +34,18 @@ No remote yet. Create it yourself as a **private** repo:
 `gh repo create danielwoww/Outify-Auto-Takeover --private --source . --push`
 
 ## Status (2026-12-19)
-Built for the **Karaoke mod**. It is on the local branch `feature/android-auto-takeover` in `C:\Projects\Karaokify`, commit 7935990, **not pushed**.
+Built for the **Karaoke mod**. It is on the local branch `feature/android-auto-takeover` in `C:\Projects\Karaokify`, **not pushed**.
 `assembleDebug` passes and the 8 unit tests pass. It has **not been tested on a phone or in Android Auto yet**: see `TESTING.md`.
 
 What's in this repo:
-- `patches/0001-android-auto-takeover.patch` — the full change against Karaokify `master`
+- `patches/` — the full change against Karaokify `master` (`git am patches/*.patch`)
 - `shared/cc/tomko/outify/auto/` — the two shared files (`TakeoverRunner.kt`, `AutoTakeover.kt`) plus the unit test
 - `TESTING.md` — test cases for phone + Desktop Head Unit
 
 ### Findings that changed the plan
-- **The mods were not listed in Android Auto.** The manifest had no `com.google.android.gms.car.application` entry.
-  The patch adds it, with `res/xml/automotive_app_desc.xml`. Sideloaded builds also need AA's *Unknown sources* setting.
+- **Android Auto listing.** The mods already show up in Android Auto (confirmed by the owner). The manifest had no
+  `com.google.android.gms.car.application` entry, which is the documented way to declare a car media app. The patch adds it,
+  with `res/xml/automotive_app_desc.xml`, to be safe on other AA versions. Sideloaded builds may need AA's *Unknown sources* setting.
 - **No Web API calls.** The handoff planned `GET /v1/me/player/devices` + `PUT /v1/me/player`.
   The mods already run their own librespot Spotify Connect device, and `Spirc.transfer()` moves the session to it by its live device id.
   So no OAuth scopes, token or name lookup is needed. Outify deliberately has no Web API fallback (`ConnectDevicesClient`).
@@ -54,7 +55,7 @@ What's in this repo:
 - While Spotify plays elsewhere, the mod mirrors it as a remote, so AA's Play would normally just resume Spotify.
 
 ### What the patch does
-1. **Take over from Spotify**: an item at the top of the AA browse root, and a session button (sync icon) shown while another device owns playback.
+1. **Take over from Spotify**: a folder at the top of the AA browse root (AA only shows browsable items there) holding a playable **Play here** item, and a session button (sync icon) shown while another device owns playback.
 2. **Play from Android Auto** while another device owns playback and is paused: takes over instead of resuming that device.
    A Pause still pauses Spotify. There is a setting for this: *Settings → Playback → Take over from Android Auto* (on by default).
 3. **Playback resumption from AA** (car start): restarts Connect, then takes over.

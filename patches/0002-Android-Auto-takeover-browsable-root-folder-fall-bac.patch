@@ -1,0 +1,155 @@
+From da2288eaa385931886e0683178782224f1fc5973 Mon Sep 17 00:00:00 2001
+From: danielwoww <120551947+danielwoww@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 17:26:49 +0100
+Subject: [PATCH 2/2] Android Auto takeover: browsable root folder, fall back
+ to normal play, debug logs
+
+---
+ .../java/cc/tomko/outify/auto/AutoTakeover.kt | 15 ++++++--
+ .../services/MediaLibrarySessionCallback.kt   | 35 +++++++++++++++----
+ .../tomko/outify/services/PlaybackService.kt  |  2 ++
+ app/src/main/res/values/strings.xml           |  1 +
+ 4 files changed, 45 insertions(+), 8 deletions(-)
+
+diff --git a/app/src/main/java/cc/tomko/outify/auto/AutoTakeover.kt b/app/src/main/java/cc/tomko/outify/auto/AutoTakeover.kt
+index 0a874ff..9cdff2d 100644
+--- a/app/src/main/java/cc/tomko/outify/auto/AutoTakeover.kt
++++ b/app/src/main/java/cc/tomko/outify/auto/AutoTakeover.kt
+@@ -65,8 +65,16 @@ class AutoTakeover @Inject constructor(
+         isPlaying = playbackStateHolder.state.value.isPlaying,
+     )
+ 
+-    /** Starts a takeover in the background. Overlapping requests are merged. */
+-    fun request(trigger: String, before: (suspend () -> Unit)? = null) {
++    /**
++     * Starts a takeover in the background. Overlapping requests are merged.
++     * With [resumeRemoteOnFailure], a failed takeover still sends the play to the
++     * device that owns playback, as the press would have done without this feature.
++     */
++    fun request(
++        trigger: String,
++        resumeRemoteOnFailure: Boolean = false,
++        before: (suspend () -> Unit)? = null,
++    ) {
+         scope.launch {
+             before?.invoke()
+             Log.i(TAG, "takeover requested by $trigger")
+@@ -76,6 +84,9 @@ class AutoTakeover @Inject constructor(
+                 TakeoverResult.Failed(error.message ?: error.javaClass.simpleName)
+             }
+             Log.i(TAG, "takeover ($trigger): $result")
++            if (resumeRemoteOnFailure && result is TakeoverResult.Failed) {
++                withContext(Dispatchers.Main) { spirc.playerPlay() }
++            }
+         }
+     }
+ 
+diff --git a/app/src/main/java/cc/tomko/outify/services/MediaLibrarySessionCallback.kt b/app/src/main/java/cc/tomko/outify/services/MediaLibrarySessionCallback.kt
+index 8acb764..7d0ecd8 100644
+--- a/app/src/main/java/cc/tomko/outify/services/MediaLibrarySessionCallback.kt
++++ b/app/src/main/java/cc/tomko/outify/services/MediaLibrarySessionCallback.kt
+@@ -56,6 +56,9 @@ class MediaLibrarySessionCallback @Inject constructor(
+         controller: MediaSession.ControllerInfo
+     ): MediaSession.ConnectionResult {
+         val connectionResult = super.onConnect(session, controller)
++        if (cc.tomko.outify.BuildConfig.DEBUG) {
++            Log.i("AutoTakeover", "connect from ${controller.packageName}, car=${session.isFromCar(controller)}")
++        }
+         return MediaSession.ConnectionResult.accept(
+             connectionResult.availableSessionCommands
+                 .buildUpon()
+@@ -83,7 +86,7 @@ class MediaLibrarySessionCallback @Inject constructor(
+         if (playerCommand == Player.COMMAND_PLAY_PAUSE &&
+             autoTakeover.interceptsPlayPress(session.isFromCar(controller))
+         ) {
+-            autoTakeover.request("Android Auto play")
++            autoTakeover.request("Android Auto play", resumeRemoteOnFailure = true)
+             return SessionError.ERROR_NOT_SUPPORTED
+         }
+         return super.onPlayerCommandRequest(session, controller, playerCommand)
+@@ -141,6 +144,10 @@ class MediaLibrarySessionCallback @Inject constructor(
+         browser: MediaSession.ControllerInfo,
+         params: MediaLibraryService.LibraryParams?
+     ): ListenableFuture<LibraryResult<MediaItem>> {
++        if (cc.tomko.outify.BuildConfig.DEBUG) {
++            val hints = params?.extras?.let { extras -> extras.keySet().associateWith { extras.get(it) } }
++            Log.i("AutoTakeover", "library root for ${browser.packageName}, hints=$hints")
++        }
+         val rootItem = MediaItem.Builder()
+             .setMediaId(PlaybackService.ROOT)
+             .setMediaMetadata(
+@@ -171,8 +178,12 @@ class MediaLibrarySessionCallback @Inject constructor(
+         pageSize: Int,
+         params: MediaLibraryService.LibraryParams?
+     ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
++        if (cc.tomko.outify.BuildConfig.DEBUG) {
++            Log.i("AutoTakeover", "children of $parentId for ${browser.packageName}")
++        }
+         val children = when (parentId) {
+             PlaybackService.ROOT -> getRootChildren()
++            PlaybackService.TAKE_OVER_FOLDER -> listOf(takeOverItem())
+             PlaybackService.PLAYLIST -> getPlaylists()
+             PlaybackService.LIKED -> getLikedTracks()
+             PlaybackService.RECENT -> getRecentTracks()
+@@ -226,16 +237,28 @@ class MediaLibrarySessionCallback @Inject constructor(
+         }
+     }
+ 
++    private fun takeOverItem(): MediaItem = MediaItem.Builder()
++        .setMediaId(PlaybackService.TAKE_OVER)
++        .setMediaMetadata(
++            MediaMetadata.Builder()
++                .setIsPlayable(true)
++                .setIsBrowsable(false)
++                .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
++                .setTitle(context.getString(R.string.media_take_over_play))
++                .setSubtitle(context.getString(R.string.media_take_over_subtitle))
++                .build()
++        )
++        .build()
++
+     private fun getRootChildren(): List<MediaItem> = listOf(
+         MediaItem.Builder()
+-            .setMediaId(PlaybackService.TAKE_OVER)
++            .setMediaId(PlaybackService.TAKE_OVER_FOLDER)
+             .setMediaMetadata(
+                 MediaMetadata.Builder()
+-                    .setIsPlayable(true)
+-                    .setIsBrowsable(false)
+-                    .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
++                    .setIsPlayable(false)
++                    .setIsBrowsable(true)
++                    .setMediaType(MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
+                     .setTitle(context.getString(R.string.media_take_over))
+-                    .setSubtitle(context.getString(R.string.media_take_over_subtitle))
+                     .build()
+             )
+             .build(),
+diff --git a/app/src/main/java/cc/tomko/outify/services/PlaybackService.kt b/app/src/main/java/cc/tomko/outify/services/PlaybackService.kt
+index a6f3519..c83e594 100644
+--- a/app/src/main/java/cc/tomko/outify/services/PlaybackService.kt
++++ b/app/src/main/java/cc/tomko/outify/services/PlaybackService.kt
+@@ -78,6 +78,8 @@ class PlaybackService : MediaLibraryService(),
+         const val SEARCH = "search"
+         const val LIKED = "liked"
+         const val RECENT = "recent"
++        /** Android Auto only shows browsable items at the root, so the action sits in a folder. */
++        const val TAKE_OVER_FOLDER = "take_over_folder"
+         const val TAKE_OVER = "take_over"
+ 
+         const val NOTIFICATION_ID = 4894
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 5272a59..17aa76f 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -407,6 +407,7 @@
+     <string name="settings_android_auto_takeover">Take over from Android Auto</string>
+     <string name="settings_android_auto_takeover_desc">When you press play on this app in Android Auto while Spotify plays elsewhere, move playback here.</string>
+     <string name="media_take_over">Take over from Spotify</string>
++    <string name="media_take_over_play">Play here</string>
+     <string name="media_take_over_subtitle">Play here instead of on the Spotify app</string>
+     <string name="settings_romanize">Romanize lyrics</string>
+     <string name="settings_lyrics_fallback">Fallback lyrics from LRCLIB</string>
+-- 
+2.56.1.windows.2
+

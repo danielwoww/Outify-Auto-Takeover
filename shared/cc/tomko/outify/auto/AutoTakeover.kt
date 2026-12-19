@@ -65,8 +65,16 @@ class AutoTakeover @Inject constructor(
         isPlaying = playbackStateHolder.state.value.isPlaying,
     )
 
-    /** Starts a takeover in the background. Overlapping requests are merged. */
-    fun request(trigger: String, before: (suspend () -> Unit)? = null) {
+    /**
+     * Starts a takeover in the background. Overlapping requests are merged.
+     * With [resumeRemoteOnFailure], a failed takeover still sends the play to the
+     * device that owns playback, as the press would have done without this feature.
+     */
+    fun request(
+        trigger: String,
+        resumeRemoteOnFailure: Boolean = false,
+        before: (suspend () -> Unit)? = null,
+    ) {
         scope.launch {
             before?.invoke()
             Log.i(TAG, "takeover requested by $trigger")
@@ -76,6 +84,9 @@ class AutoTakeover @Inject constructor(
                 TakeoverResult.Failed(error.message ?: error.javaClass.simpleName)
             }
             Log.i(TAG, "takeover ($trigger): $result")
+            if (resumeRemoteOnFailure && result is TakeoverResult.Failed) {
+                withContext(Dispatchers.Main) { spirc.playerPlay() }
+            }
         }
     }
 
