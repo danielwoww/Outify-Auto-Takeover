@@ -23,9 +23,13 @@ between Spotify Connect devices: the Outify mods (Karaoke, Nightcore) and anythi
 - Switching between the Spotify devices and the Karaoke mod works cleanly.
 - It also works with the Karaoke mod closed in the background: the switch wakes it.
 
-**Mod side:**
-- **Karaoke:** merged in danielwoww/Outify-Karaoke-Mod#1 (switcher commands, and no `MediaBrowserService` action, so it's hidden from Android Auto).
-- **Nightcore:** the same change is in danielwoww/Outify-Nightcore-Mod#3. It builds and its tests pass, but it hasn't been tried on the phone yet.
+**Released 2026-12-19:** Outify Switch 1.0.0 (this repo, now public), Karaoke 2.1.0-karaoke.2 (#1, #2), Nightcore 2.1.0-nightcore.5 (#3, #4).
+Both mods have the switcher commands and no `MediaBrowserService` action (hidden from Android Auto).
+**Speed fix:** librespot blocked its Connect command loop while awaiting its own take-over transfer request, so Spotify's
+transfer came through only after a ~3 s timeout (410 Gone). Fixed in danielwoww/librespot (871b445 Karaoke branch,
+c767a10 Nightcore branch); upstream librespot-org and iTomKo/librespot still have it. Measured Nightcore → Karaoke:
+done after 0.9 s (was 6.6 s) when running, 2.9 s (was ~9 s) when closed.
+Native libs: see the build notes in memory (cargo ndk needs real ASCII copies of rustup and the NDK, `C:\rustup-real`, `C:\ndk-ascii`).
 
 **Not yet tried in Android Auto.**
 
