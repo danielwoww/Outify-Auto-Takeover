@@ -1,75 +1,44 @@
-# Outify Auto Takeover
+# Outify Switch
 
-A separate Android app, and the only one you pick in Android Auto, that switches Spotify playback
-between Spotify Connect devices: the Outify mods (Karaoke, Nightcore) and anything else in the list
-(the Spotify app, speakers). It wakes a mod that isn't running and lets it take playback over.
+Pick where Spotify plays, from Android Auto.
 
-## Why a separate app
-- With the takeover built into each mod, Android Auto would show every mod as its own player.
-- One app gives one player screen that steers whichever device is playing.
+Outify Switch is one media app in Android Auto that lists your Spotify Connect devices: the
+[Outify Karaoke Mod](https://github.com/danielwoww/Outify-Karaoke-Mod),
+[Outify Nightcore Mod](https://github.com/danielwoww/Outify-Nightcore-Mod), the Spotify app and your speakers.
+Tap one and playback moves there, keeping the song, the position and the queue.
 
-## What we know (from the code and from testing)
-- A mod starts its Connect device as soon as its process starts (`OutifyApplication.onCreate` → `SpircController.start()`).
-  Connecting to its exported media session (`PlaybackService`) from another app starts that process, which is how it gets woken.
-- Picking a sleeping mod in another device picker fails: the mod's Connect device only exists while its process runs.
-- Picking the Karaoke device from the Nightcore picker failed with
-  `Connect transfer failed: librespot error: invalid state: there's no active playback to transfer`.
-  A transfer needs an active Spotify session. When nothing is playing, the target has to *load* something (last context / liked songs) instead of transferring.
-- The mods already have the pieces: device roster (`SpClient.getDevices()`), transfer to any device
-  (`SpClient.transferPlaybackDevice`) and pull-to-self (`Spirc.transfer()`). They have no Web API fallback by design.
+- **Wakes the mods.** A mod doesn't have to be open. Tapping it starts it in the background and moves playback to it.
+- **Keeps what plays.** Switching moves the current Spotify session. Only when nothing plays anywhere does a mod start your last playlist (or liked songs).
+- **One player in the car.** The mods no longer show up in Android Auto themselves. Outify Switch shows what plays, on whichever device.
+- **No login.** Outify Switch has no Spotify code of its own. It asks the mods, which are already logged in.
 
-## Status
-**Tested on the phone (realme, Android 16) on 2026-12-19, from the app's test page:**
-- Switching between the Spotify devices and the Karaoke mod works cleanly.
-- It also works with the Karaoke mod closed in the background: the switch wakes it.
+## Requirements
+- Outify Karaoke Mod **2.1.0-karaoke.2** or Outify Nightcore Mod **2.1.0-nightcore.5** or newer, logged in.
+  Older versions don't accept commands from Outify Switch.
+- Spotify Premium (the mods need it).
+- Android 8 or newer.
 
-**Mod side:**
-- **Karaoke:** merged in danielwoww/Outify-Karaoke-Mod#1 (switcher commands, and no `MediaBrowserService` action, so it's hidden from Android Auto).
-- **Nightcore:** the same change is in danielwoww/Outify-Nightcore-Mod#3. It builds and its tests pass, but it hasn't been tried on the phone yet.
+## Install
+1. Download `Outify-Switch-<version>.apk` from [Releases](../../releases) and install it.
+2. Android Auto only lists apps that aren't from the Play Store when *Unknown sources* is on:
+   Android Auto settings → tap *Version* ten times → ⋮ → *Developer settings* → **Unknown sources**.
+3. In the car, open **Outify Switch** → **Devices** and pick where to play.
 
-**Not yet tried in Android Auto.**
+Opening Outify Switch on the phone shows the same Devices list, so you can try it without a car.
 
 ## How it works
-**This app, Outify Switch** (`io.github.danielwoww.outify.switcher`, about 4 MB, no Spotify code or login of its own):
-- **Android Auto browse list:** **Devices**, which shows the installed Outify mods (even when asleep) and then the other Spotify Connect devices.
-  The list comes from the last used mod, which is woken to read it.
-- **Tap a mod:** connects to its media session, which wakes it, then sends `TAKE_OVER`. The mod moves the current session (same track, position and queue) to itself.
-  If nothing plays anywhere, it resumes its last played context, or liked songs.
-- **Tap another device:** the last used mod moves playback there (`TRANSFER_TO`).
-- **One player screen:** the player mirrors the connected mod's session. That session itself mirrors the Spotify app or speaker when one of those plays.
-- **No second notification:** this app plays no audio itself, so the mod shows the only playback notification.
+The mods run their own Spotify Connect device (librespot). Outify Switch connects to a mod's media session.
+Connecting starts the mod if it was closed, and Outify Switch then sends it one of three commands:
+`TAKE_OVER` (move playback to the mod), `GET_DEVICES` (the device list) or `TRANSFER_TO` (move playback to another device).
+The mods accept these only from Outify Switch. See `SwitcherBridge` in the mods and `SwitcherService` here.
 
-**The mod side** is `SwitcherBridge` + `TakeoverRunner`: merged in Karaoke (#1), PR open for Nightcore (#3).
-The mod accepts `outify.switcher.TAKE_OVER`, `GET_DEVICES` and `TRANSFER_TO` only from the switcher's package.
-After a take over it re-checks for 2.5 s and takes playback back once if Spotify grabs it.
-The first version of the mod change is also kept as `mod-side/0001-switcher-commands-karaoke.patch`.
+## Build
+```
+./gradlew :app:assembleDebug
+```
+For a signed release, set `ANDROID_KEYSTORE_FILE`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and
+`ANDROID_KEY_PASSWORD`, then run `./gradlew :app:assembleRelease`.
 
-Build: `./gradlew :app:assembleDebug` (unset `ANDROID_HOME` if Gradle complains about two SDK paths).
-
-## Testing on the phone
-1. Install the Karaoke mod built from `feature/switcher-commands`, and `app/build/outputs/apk/debug/app-debug.apk` from this repo.
-2. Android Auto may need *Unknown sources* (AA settings → tap Version 10× → ⋮ → Developer settings).
-3. `adb logcat -s Switcher ModLink SwitcherBridge`
-4. Cases, riskiest first:
-   - **Karaoke force-stopped, screen off, Spotify app playing → tap Outify Karaoke in AA.** This tests waking.
-     A mod woken by another app counts as a background app, and Android 12+ may refuse its foreground start
-     (look for `foreground service start not allowed` in logcat). If it plays but stops after a while, that's the cause.
-   - Spotify app playing → Outify Switch → Devices → Outify Karaoke: the same song continues on Karaoke.
-   - Nothing playing, Karaoke closed → tap Outify Karaoke: Karaoke wakes and starts its last playback.
-   - Karaoke playing → tap the phone's Spotify device: playback moves back.
-   - The player screen shows the song and play/pause works for whichever device plays.
-5. **Known gap: Android Auto will still list Karaoke and Nightcore next to Outify Switch.** That's probably
-   because their manifests declare `android.media.browse.MediaBrowserService`, which Bluetooth and system media
-   resumption also use. A test build of the mod without it would show whether the extra entries go away. Also watch whether
-   AA's player jumps to the mod's own entry once the mod plays.
-
-## History
-The first attempt, the takeover built into the Karaoke mod, is on branch `mod-patch-karaoke`.
-It is also on the local branch `feature/android-auto-takeover` in `C:\Projects\Karaokify`, which is not pushed.
-Parts of it are reusable for step 2, such as `TakeoverRunner` (wait for ready → transfer → retry once if Spotify grabs it back).
-
-## Reference code (on this PC, C:\Projects)
-- Outify upstream: https://github.com/iTomKo/Outify
-- Karaoke mod: C:\Projects\Karaokify — https://github.com/danielwoww/Outify-Karaoke-Mod
-- Nightcore mod: C:\Projects\Outify-Nightcore-Mod — https://github.com/danielwoww/Outify-Nightcore-Mod
-- Earlier Android Auto experiments: C:\Projects\AA
+## Status
+Tested on a phone (Android 16): switching between the Spotify app and the Karaoke mod works both ways, also with the mod closed.
+It hasn't been tested in a car yet. Please open an issue if something doesn't work there.
