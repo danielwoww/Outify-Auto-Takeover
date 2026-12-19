@@ -39,10 +39,10 @@ between Spotify Connect devices: the Outify mods (Karaoke, Nightcore) and anythi
 - **One player screen:** the player mirrors the connected mod's session. That session itself mirrors the Spotify app or speaker when one of those plays.
 - **No second notification:** this app plays no audio itself, so the mod shows the only playback notification.
 
-**The mod side** (`SwitcherBridge` + `TakeoverRunner`) is on branch `feature/switcher-commands` in `C:\Projects\Karaokify`, which is **not pushed**.
+**The mod side** is `SwitcherBridge` + `TakeoverRunner`: merged in Karaoke (#1), PR open for Nightcore (#3).
 The mod accepts `outify.switcher.TAKE_OVER`, `GET_DEVICES` and `TRANSFER_TO` only from the switcher's package.
 After a take over it re-checks for 2.5 s and takes playback back once if Spotify grabs it.
-**Nightcore doesn't have it yet.** The mod change is also kept as `mod-side/0001-switcher-commands-karaoke.patch` (`git am` on Karaokify `master`).
+The first version of the mod change is also kept as `mod-side/0001-switcher-commands-karaoke.patch`.
 
 Build: `./gradlew :app:assembleDebug` (unset `ANDROID_HOME` if Gradle complains about two SDK paths).
 
