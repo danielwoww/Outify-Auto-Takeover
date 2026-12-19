@@ -56,6 +56,11 @@ class IdlePlayer(
  */
 @UnstableApi
 class MirrorPlayer(player: Player) : ForwardingPlayer(player) {
+
+    // A MediaController reports false here, and MediaSession.setPlayer refuses such a player.
+    // This session only relays the mod's own session to Android Auto, which is what we want.
+    override fun canAdvertiseSession(): Boolean = true
+
     private val wrapped = mutableMapOf<Player.Listener, Player.Listener>()
 
     override fun getAvailableCommands(): Player.Commands = super.getAvailableCommands().withSetMediaItem()

@@ -92,8 +92,8 @@ class SwitcherService : MediaLibraryService() {
             throw IllegalStateException(getString(R.string.error_mod_outdated, mod.label))
         }
         val old = link
-        link = fresh
         session.player = MirrorPlayer(fresh.controller)
+        link = fresh
         old?.release()
         fresh
     }
