@@ -1,0 +1,749 @@
+From 793599067612cbc1c15e9f87f381a2b02ada0d83 Mon Sep 17 00:00:00 2001
+From: danielwoww <120551947+danielwoww@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 17:18:26 +0100
+Subject: [PATCH] Android Auto: take playback over from Spotify
+
+Lists the app as an Android Auto media app, adds a 'Take over from Spotify'
+browse item and session button, and turns an Android Auto play press into a
+Connect transfer to this device while another device owns playback. Retries
+once if Spotify grabs the session back right after.
+---
+ app/src/main/AndroidManifest.xml              |   5 +
+ .../cc/tomko/outify/MediaSessionConstants.kt  |   2 +
+ .../java/cc/tomko/outify/auto/AutoTakeover.kt |  88 ++++++++++++
+ .../cc/tomko/outify/auto/TakeoverRunner.kt    | 104 ++++++++++++++
+ .../data/repository/SettingsRepository.kt     |  12 ++
+ .../java/cc/tomko/outify/playback/Player.kt   |  14 ++
+ .../services/MediaLibrarySessionCallback.kt   |  71 +++++++++-
+ .../tomko/outify/services/PlaybackService.kt  |  15 +-
+ .../screens/settings/PlaybackSettingScreen.kt |  10 ++
+ .../settings/PlaybackSettingViewModel.kt      |   6 +
+ app/src/main/res/values/strings.xml           |   4 +
+ app/src/main/res/xml/automotive_app_desc.xml  |   4 +
+ .../tomko/outify/auto/TakeoverRunnerTest.kt   | 132 ++++++++++++++++++
+ 13 files changed, 464 insertions(+), 3 deletions(-)
+ create mode 100644 app/src/main/java/cc/tomko/outify/auto/AutoTakeover.kt
+ create mode 100644 app/src/main/java/cc/tomko/outify/auto/TakeoverRunner.kt
+ create mode 100644 app/src/main/res/xml/automotive_app_desc.xml
+ create mode 100644 app/src/test/java/cc/tomko/outify/auto/TakeoverRunnerTest.kt
+
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 9fc322a..2f6edaf 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -32,6 +32,11 @@
+         android:theme="@style/Theme.Material3Expressive"
+         android:usesCleartextTraffic="false">
+ 
++        <!-- Lists this app as a media app in Android Auto. -->
++        <meta-data
++            android:name="com.google.android.gms.car.application"
++            android:resource="@xml/automotive_app_desc" />
++
+         <service
+             android:name=".services.OAuthService"
+             android:enabled="true"
+diff --git a/app/src/main/java/cc/tomko/outify/MediaSessionConstants.kt b/app/src/main/java/cc/tomko/outify/MediaSessionConstants.kt
+index b054f57..b4457e6 100644
+--- a/app/src/main/java/cc/tomko/outify/MediaSessionConstants.kt
++++ b/app/src/main/java/cc/tomko/outify/MediaSessionConstants.kt
+@@ -8,9 +8,11 @@ object MediaSessionConstants {
+     const val ACTION_TOGGLE_START_RADIO = "toggle_start_radio"
+     const val ACTION_TOGGLE_SHUFFLE = "toggle_shuffle"
+     const val ACTION_TOGGLE_REPEAT_MODE = "toggle_repeat_mode"
++    const val ACTION_TAKE_OVER = "take_over_playback"
+ 
+     val CommandToggleLike = SessionCommand(ACTION_TOGGLE_LIKE, Bundle.EMPTY)
+     val CommandToggleStartRadio = SessionCommand(ACTION_TOGGLE_START_RADIO, Bundle.EMPTY)
+     val CommandToggleShuffle = SessionCommand(ACTION_TOGGLE_SHUFFLE, Bundle.EMPTY)
+     val CommandToggleRepeatMode = SessionCommand(ACTION_TOGGLE_REPEAT_MODE, Bundle.EMPTY)
++    val CommandTakeOver = SessionCommand(ACTION_TAKE_OVER, Bundle.EMPTY)
+ }
+\ No newline at end of file
+diff --git a/app/src/main/java/cc/tomko/outify/auto/AutoTakeover.kt b/app/src/main/java/cc/tomko/outify/auto/AutoTakeover.kt
+new file mode 100644
+index 0000000..0a874ff
+--- /dev/null
++++ b/app/src/main/java/cc/tomko/outify/auto/AutoTakeover.kt
+@@ -0,0 +1,88 @@
++package cc.tomko.outify.auto
++
++import android.util.Log
++import cc.tomko.outify.core.spirc.SpircWrapper
++import cc.tomko.outify.data.repository.SettingsRepository
++import cc.tomko.outify.playback.PlaybackStateHolder
++import cc.tomko.outify.playback.model.PlaybackOwner
++import cc.tomko.outify.playback.model.PlaybackState
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.flow.SharingStarted
++import kotlinx.coroutines.flow.StateFlow
++import kotlinx.coroutines.flow.first
++import kotlinx.coroutines.flow.stateIn
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
++import kotlinx.coroutines.withTimeoutOrNull
++import javax.inject.Inject
++import javax.inject.Singleton
++import kotlin.time.Duration
++
++/**
++ * Takes Spotify playback over from another Connect device (usually the Spotify
++ * app on the same phone) when the user picks this app in Android Auto.
++ *
++ * Uses the app's own librespot Connect session, so it needs no Web API token or
++ * device id lookup: Connect moves the session to this device by its live id.
++ */
++@Singleton
++class AutoTakeover @Inject constructor(
++    private val spirc: SpircWrapper,
++    private val playbackStateHolder: PlaybackStateHolder,
++    settings: SettingsRepository,
++) {
++    private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
++
++    /** "Take over when playing from Android Auto" setting. */
++    val enabled: StateFlow<Boolean> =
++        settings.androidAutoTakeover.stateIn(scope, SharingStarted.Eagerly, true)
++
++    private val runner = TakeoverRunner(object : TakeoverPort {
++        override suspend fun awaitReady(timeout: Duration): Boolean =
++            spirc.isUsable || withTimeoutOrNull(timeout) { spirc.isUsableFlow.first { it } } != null
++
++        override fun isLocalActive(): Boolean = playbackStateHolder.state.value.isLocallyActive()
++
++        override fun isPlaying(): Boolean = playbackStateHolder.state.value.isPlaying
++
++        override suspend fun transfer(): Boolean = withContext(Dispatchers.IO) { spirc.transfer() }
++
++        override suspend fun awaitLocalActive(timeout: Duration): Boolean =
++            withTimeoutOrNull(timeout) {
++                playbackStateHolder.state.first { it.isLocallyActive() }
++            } != null
++
++        override suspend fun play(): Boolean = withContext(Dispatchers.Main) { spirc.playerPlay() }
++    })
++
++    /** Whether a play press from this controller should become a takeover. */
++    fun interceptsPlayPress(fromAndroidAuto: Boolean): Boolean = shouldTakeOverOnPlayPress(
++        enabled = enabled.value,
++        fromAndroidAuto = fromAndroidAuto,
++        localPlaybackAllowed = playbackStateHolder.localPlaybackAllowed,
++        isPlaying = playbackStateHolder.state.value.isPlaying,
++    )
++
++    /** Starts a takeover in the background. Overlapping requests are merged. */
++    fun request(trigger: String, before: (suspend () -> Unit)? = null) {
++        scope.launch {
++            before?.invoke()
++            Log.i(TAG, "takeover requested by $trigger")
++            val result = try {
++                runner.run(play = true)
++            } catch (error: Exception) {
++                TakeoverResult.Failed(error.message ?: error.javaClass.simpleName)
++            }
++            Log.i(TAG, "takeover ($trigger): $result")
++        }
++    }
++
++    private fun PlaybackState.isLocallyActive() =
++        owner == PlaybackOwner.LOCAL && isActiveDevice
++
++    companion object {
++        private const val TAG = "AutoTakeover"
++    }
++}
+diff --git a/app/src/main/java/cc/tomko/outify/auto/TakeoverRunner.kt b/app/src/main/java/cc/tomko/outify/auto/TakeoverRunner.kt
+new file mode 100644
+index 0000000..80c2145
+--- /dev/null
++++ b/app/src/main/java/cc/tomko/outify/auto/TakeoverRunner.kt
+@@ -0,0 +1,104 @@
++package cc.tomko.outify.auto
++
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.sync.Mutex
++import kotlin.time.Duration
++import kotlin.time.Duration.Companion.milliseconds
++import kotlin.time.Duration.Companion.seconds
++
++/**
++ * What the takeover needs from the app. Kept small so the logic can be tested
++ * without librespot, and shared between the Outify mods.
++ */
++interface TakeoverPort {
++    /** Waits until the Connect runtime can take commands. */
++    suspend fun awaitReady(timeout: Duration): Boolean
++
++    /** True when this device owns Spotify playback. */
++    fun isLocalActive(): Boolean
++
++    fun isPlaying(): Boolean
++
++    /** Asks Spotify Connect to move the current session to this device. */
++    suspend fun transfer(): Boolean
++
++    suspend fun awaitLocalActive(timeout: Duration): Boolean
++
++    suspend fun play(): Boolean
++}
++
++sealed interface TakeoverResult {
++    data object AlreadyActive : TakeoverResult
++    data class TookOver(val retried: Boolean) : TakeoverResult
++    data class Failed(val reason: String) : TakeoverResult
++
++    /** Another takeover was already running; this request was dropped. */
++    data object Busy : TakeoverResult
++}
++
++/**
++ * Moves Spotify playback to this device.
++ *
++ * Spotify (the official app) tends to claim the Connect session right after the
++ * car connects, so after a successful transfer the runner waits [settleDelay] and
++ * takes playback back once if it was lost. It never transfers more than twice per run.
++ */
++class TakeoverRunner(
++    private val port: TakeoverPort,
++    private val readyTimeout: Duration = 15.seconds,
++    private val activeTimeout: Duration = 8.seconds,
++    private val settleDelay: Duration = 2_500.milliseconds,
++) {
++    private val mutex = Mutex()
++
++    suspend fun run(play: Boolean = true): TakeoverResult {
++        if (!mutex.tryLock()) return TakeoverResult.Busy
++        try {
++            if (!port.awaitReady(readyTimeout)) return TakeoverResult.Failed("Connect is not ready")
++
++            if (port.isLocalActive()) {
++                if (play && !port.isPlaying()) port.play()
++                return TakeoverResult.AlreadyActive
++            }
++
++            var transfers = 0
++            suspend fun transferAndWait(): Boolean {
++                transfers++
++                return port.transfer() && port.awaitLocalActive(activeTimeout)
++            }
++
++            if (!transferAndWait() && !transferAndWait()) {
++                return TakeoverResult.Failed("Spotify did not hand playback over")
++            }
++            if (play && !port.isPlaying()) port.play()
++
++            if (transfers == 1) {
++                delay(settleDelay)
++                if (!port.isLocalActive()) {
++                    if (!transferAndWait()) {
++                        return TakeoverResult.Failed("Spotify took playback back")
++                    }
++                    if (play && !port.isPlaying()) port.play()
++                }
++            }
++            return TakeoverResult.TookOver(retried = transfers > 1)
++        } finally {
++            mutex.unlock()
++        }
++    }
++}
++
++/**
++ * Whether a play/pause press from a controller should take playback over instead
++ * of being sent to the device that is playing now.
++ *
++ * Only Android Auto presses do this, only while another device (or nothing yet)
++ * owns playback, and only when that press means "play": pausing Spotify from the
++ * car must still pause it.
++ */
++fun shouldTakeOverOnPlayPress(
++    enabled: Boolean,
++    fromAndroidAuto: Boolean,
++    localPlaybackAllowed: Boolean,
++    isPlaying: Boolean,
++): Boolean = enabled && fromAndroidAuto && !localPlaybackAllowed && !isPlaying
+diff --git a/app/src/main/java/cc/tomko/outify/data/repository/SettingsRepository.kt b/app/src/main/java/cc/tomko/outify/data/repository/SettingsRepository.kt
+index aca13d3..0f48120 100644
+--- a/app/src/main/java/cc/tomko/outify/data/repository/SettingsRepository.kt
++++ b/app/src/main/java/cc/tomko/outify/data/repository/SettingsRepository.kt
+@@ -52,6 +52,7 @@ class SettingsRepository @Inject constructor(
+          * Should we auto transfer the playback session upon connect
+          */
+         val AUTO_TRANSFER = booleanPreferencesKey("auto_transfer")
++        val ANDROID_AUTO_TAKEOVER = booleanPreferencesKey("android_auto_takeover")
+         val SMART_TRANSFER = booleanPreferencesKey("smart_transfer")
+         val BITRATE = stringPreferencesKey("bitrate")
+         val CROSSFADE_MILLIS = intPreferencesKey("crossfade_millis")
+@@ -183,6 +184,7 @@ class SettingsRepository @Inject constructor(
+             keepalive = prefs[Keys.KEEPALIVE] ?: default.keepalive,
+             autoTransfer = prefs[Keys.AUTO_TRANSFER] ?: default.autoTransfer,
+             smartTransfer = prefs[Keys.SMART_TRANSFER] ?: default.smartTransfer,
++            androidAutoTakeover = prefs[Keys.ANDROID_AUTO_TAKEOVER] ?: default.androidAutoTakeover,
+             bitrate = Bitrate.valueOf(bitrate),
+             crossfadeMillis = prefs[Keys.CROSSFADE_MILLIS] ?: default.crossfadeMillis,
+             deviceName = prefs[Keys.DEVICE_NAME] ?: default.deviceName,
+@@ -289,6 +291,10 @@ class SettingsRepository @Inject constructor(
+         it[Keys.SMART_TRANSFER] ?: PlaybackSettings.Default.smartTransfer
+     }
+ 
++    val androidAutoTakeover = dataStore.data.map {
++        it[Keys.ANDROID_AUTO_TAKEOVER] ?: PlaybackSettings.Default.androidAutoTakeover
++    }
++
+     val bitrate = dataStore.data.map {
+         val bitrate = it[Keys.BITRATE] ?: Bitrate.KBPS320.name
+         Bitrate.valueOf(bitrate)
+@@ -379,6 +385,10 @@ class SettingsRepository @Inject constructor(
+         dataStore.edit { it[Keys.SMART_TRANSFER] = enabled }
+     }
+ 
++    suspend fun setAndroidAutoTakeover(enabled: Boolean) {
++        dataStore.edit { it[Keys.ANDROID_AUTO_TAKEOVER] = enabled }
++    }
++
+     suspend fun setDeviceName(name: String) {
+         dataStore.edit { it[Keys.DEVICE_NAME] = name }
+     }
+@@ -661,6 +671,8 @@ data class PlaybackSettings(
+     val keepalive: Boolean = true,
+     val autoTransfer: Boolean = true,
+     val smartTransfer: Boolean = true,
++    /** Take playback over from Spotify when this app is played from Android Auto. */
++    val androidAutoTakeover: Boolean = true,
+     val bitrate: Bitrate = Bitrate.KBPS320,
+     val crossfadeMillis: Int = 5_000,
+     val deviceName: String = "Outify Karaoke",
+diff --git a/app/src/main/java/cc/tomko/outify/playback/Player.kt b/app/src/main/java/cc/tomko/outify/playback/Player.kt
+index d447e4b..048ae2a 100644
+--- a/app/src/main/java/cc/tomko/outify/playback/Player.kt
++++ b/app/src/main/java/cc/tomko/outify/playback/Player.kt
+@@ -521,6 +521,17 @@ class Player @Inject constructor(
+         return super.handlePrepare()
+     }
+ 
++    /**
++     * Media3 drops browse-item taps (play from media id) unless the player offers
++     * COMMAND_SET_MEDIA_ITEM. The session callback handles those requests, so the
++     * queue itself is never replaced here: Spotify Connect owns it.
++     */
++    override fun handleSetMediaItems(
++        mediaItems: MutableList<MediaItem>,
++        startIndex: Int,
++        startPositionMs: Long
++    ): ListenableFuture<*> = Futures.immediateVoidFuture()
++
+     public override fun handleRelease(): ListenableFuture<*> {
+         scope.cancel()
+         engine.pause()
+@@ -536,6 +547,8 @@ class Player @Inject constructor(
+             val allowed = spirc.connectPlayback.snapshot.value?.allowed.orEmpty()
+             return Player.Commands.Builder()
+                 .add(COMMAND_GET_CURRENT_MEDIA_ITEM).add(COMMAND_GET_METADATA)
++                // Lets Android Auto's "Take over from Spotify" item reach the session callback.
++                .add(COMMAND_SET_MEDIA_ITEM)
+                 .apply {
+                     if ("resume" in allowed || "pause" in allowed) add(COMMAND_PLAY_PAUSE)
+                     if ("seek_to" in allowed) add(COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
+@@ -561,6 +574,7 @@ class Player @Inject constructor(
+             .add(COMMAND_SET_REPEAT_MODE)
+             .add(COMMAND_SET_SHUFFLE_MODE)
+             .add(COMMAND_STOP)
++            .add(COMMAND_SET_MEDIA_ITEM)
+ 
+         return builder.build()
+     }
+diff --git a/app/src/main/java/cc/tomko/outify/services/MediaLibrarySessionCallback.kt b/app/src/main/java/cc/tomko/outify/services/MediaLibrarySessionCallback.kt
+index e83662a..8acb764 100644
+--- a/app/src/main/java/cc/tomko/outify/services/MediaLibrarySessionCallback.kt
++++ b/app/src/main/java/cc/tomko/outify/services/MediaLibrarySessionCallback.kt
+@@ -8,6 +8,7 @@ import androidx.core.net.toUri
+ import androidx.media3.common.MediaItem
+ import androidx.media3.common.MediaMetadata
+ import androidx.media3.common.MediaMetadata.MEDIA_TYPE_MUSIC
++import androidx.media3.common.Player
+ import androidx.media3.common.util.UnstableApi
+ import androidx.media3.session.LibraryResult
+ import androidx.media3.session.MediaLibraryService
+@@ -18,6 +19,7 @@ import androidx.media3.session.SessionResult
+ import cc.tomko.outify.ALBUM_COVER_URL
+ import cc.tomko.outify.MediaSessionConstants
+ import cc.tomko.outify.R
++import cc.tomko.outify.auto.AutoTakeover
+ import cc.tomko.outify.core.SpClient
+ import cc.tomko.outify.core.model.CoverSize
+ import cc.tomko.outify.core.model.Track
+@@ -38,6 +40,7 @@ class MediaLibrarySessionCallback @Inject constructor(
+     @ApplicationContext private val context: Context,
+     private val spClient: SpClient,
+     private val spircController: SpircController,
++    private val autoTakeover: AutoTakeover,
+ ) : MediaLibraryService.MediaLibrarySession.Callback {
+ 
+     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+@@ -60,6 +63,7 @@ class MediaLibrarySessionCallback @Inject constructor(
+                 .add(MediaSessionConstants.CommandToggleStartRadio)
+                 .add(MediaSessionConstants.CommandToggleShuffle)
+                 .add(MediaSessionConstants.CommandToggleRepeatMode)
++                .add(MediaSessionConstants.CommandTakeOver)
+                 .build(),
+             connectionResult.availablePlayerCommands
+         )
+@@ -74,6 +78,14 @@ class MediaLibrarySessionCallback @Inject constructor(
+         if (cc.tomko.outify.BuildConfig.DEBUG) {
+             Log.i("OutifyPause", "player command $playerCommand from ${controller.packageName} (uid ${controller.uid}, trusted=${controller.isTrusted})")
+         }
++        // Play pressed in Android Auto while Spotify owns playback: take it over
++        // instead of resuming Spotify's own device.
++        if (playerCommand == Player.COMMAND_PLAY_PAUSE &&
++            autoTakeover.interceptsPlayPress(session.isFromCar(controller))
++        ) {
++            autoTakeover.request("Android Auto play")
++            return SessionError.ERROR_NOT_SUPPORTED
++        }
+         return super.onPlayerCommandRequest(session, controller, playerCommand)
+     }
+ 
+@@ -96,8 +108,14 @@ class MediaLibrarySessionCallback @Inject constructor(
+         if (cc.tomko.outify.BuildConfig.DEBUG) {
+             Log.i("OutifyPause", "playback resumption from ${controller.packageName}, forPlayback=$isForPlayback: restarting spirc")
+         }
+-        scope.launch {
+-            spircController.restart()
++        if (isForPlayback && autoTakeover.enabled.value && mediaSession.isFromCar(controller)) {
++            autoTakeover.request("Android Auto resumption") {
++                spircController.restartAndAwaitReady("android auto resumption")
++            }
++        } else {
++            scope.launch {
++                spircController.restart()
++            }
+         }
+         return super.onPlaybackResumption(mediaSession, controller, isForPlayback)
+     }
+@@ -113,6 +131,7 @@ class MediaLibrarySessionCallback @Inject constructor(
+             MediaSessionConstants.ACTION_TOGGLE_START_RADIO -> toggleStartRadio()
+             MediaSessionConstants.ACTION_TOGGLE_REPEAT_MODE -> toggleRepeatMode()
+             MediaSessionConstants.ACTION_TOGGLE_SHUFFLE -> toggleShuffle()
++            MediaSessionConstants.ACTION_TAKE_OVER -> autoTakeover.request("take over button")
+         }
+         return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+     }
+@@ -163,6 +182,37 @@ class MediaLibrarySessionCallback @Inject constructor(
+         return Futures.immediateFuture(LibraryResult.ofItemList(children, params))
+     }
+ 
++    /**
++     * The "Take over from Spotify" browse item is not a real track: start the
++     * takeover and fail the request, so Media3 neither replaces the queue nor
++     * sends a play to the device that is playing now.
++     */
++    override fun onSetMediaItems(
++        mediaSession: MediaSession,
++        controller: MediaSession.ControllerInfo,
++        mediaItems: MutableList<MediaItem>,
++        startIndex: Int,
++        startPositionMs: Long
++    ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
++        if (mediaItems.any { it.mediaId == PlaybackService.TAKE_OVER }) {
++            autoTakeover.request("take over browse item")
++            return Futures.immediateFailedFuture(UnsupportedOperationException("take over is not a track"))
++        }
++        return super.onSetMediaItems(mediaSession, controller, mediaItems, startIndex, startPositionMs)
++    }
++
++    override fun onAddMediaItems(
++        mediaSession: MediaSession,
++        controller: MediaSession.ControllerInfo,
++        mediaItems: MutableList<MediaItem>
++    ): ListenableFuture<MutableList<MediaItem>> {
++        if (mediaItems.any { it.mediaId == PlaybackService.TAKE_OVER }) {
++            autoTakeover.request("take over browse item")
++            return Futures.immediateFailedFuture(UnsupportedOperationException("take over is not a track"))
++        }
++        return super.onAddMediaItems(mediaSession, controller, mediaItems)
++    }
++
+     override fun onGetItem(
+         session: MediaLibraryService.MediaLibrarySession,
+         browser: MediaSession.ControllerInfo,
+@@ -177,6 +227,18 @@ class MediaLibrarySessionCallback @Inject constructor(
+     }
+ 
+     private fun getRootChildren(): List<MediaItem> = listOf(
++        MediaItem.Builder()
++            .setMediaId(PlaybackService.TAKE_OVER)
++            .setMediaMetadata(
++                MediaMetadata.Builder()
++                    .setIsPlayable(true)
++                    .setIsBrowsable(false)
++                    .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
++                    .setTitle(context.getString(R.string.media_take_over))
++                    .setSubtitle(context.getString(R.string.media_take_over_subtitle))
++                    .build()
++            )
++            .build(),
+         MediaItem.Builder()
+             .setMediaId(PlaybackService.RECENT)
+             .setMediaMetadata(
+@@ -295,3 +357,8 @@ private fun Track.toMediaItem(isPlayable: Boolean = true, isBrowsable: Boolean =
+                 .build()
+         )
+         .build()
++
++/** Android Auto on a phone, or Android Automotive in the car itself. */
++@UnstableApi
++private fun MediaSession.isFromCar(controller: MediaSession.ControllerInfo): Boolean =
++    isAutoCompanionController(controller) || isAutomotiveController(controller)
+diff --git a/app/src/main/java/cc/tomko/outify/services/PlaybackService.kt b/app/src/main/java/cc/tomko/outify/services/PlaybackService.kt
+index 1c1096d..a6f3519 100644
+--- a/app/src/main/java/cc/tomko/outify/services/PlaybackService.kt
++++ b/app/src/main/java/cc/tomko/outify/services/PlaybackService.kt
+@@ -78,6 +78,7 @@ class PlaybackService : MediaLibraryService(),
+         const val SEARCH = "search"
+         const val LIKED = "liked"
+         const val RECENT = "recent"
++        const val TAKE_OVER = "take_over"
+ 
+         const val NOTIFICATION_ID = 4894
+         const val CHANNEL_ID = "outify_channel_01"
+@@ -265,6 +266,12 @@ class PlaybackService : MediaLibraryService(),
+                 }
+         }
+ 
++        // Show or hide the "take over" button when playback moves between devices.
++        scope.launch {
++            playbackStateHolder.state.map { it.owner }.distinctUntilChanged()
++                .collect { updateNotification() }
++        }
++
+         registerReceiver(
+             becomingNoisyListener,
+             IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+@@ -376,7 +383,13 @@ class PlaybackService : MediaLibraryService(),
+             } else {
+                 likedDao.containsEpisode(audio.id)
+             }
+-            val buttons = listOf(
++            val buttons = listOfNotNull(
++                // Offered while another device (the Spotify app) owns playback.
++                if (playbackStateHolder.localPlaybackAllowed) null
++                else CommandButton.Builder(CommandButton.ICON_SYNC)
++                    .setDisplayName(getString(R.string.media_take_over))
++                    .setSessionCommand(MediaSessionConstants.CommandTakeOver)
++                    .build(),
+                 shuffleNotificationButton(
+                     enabled = shuffle,
+                     hasAudio = hasAudio && playbackStateHolder.localPlaybackAllowed,
+diff --git a/app/src/main/java/cc/tomko/outify/ui/screens/settings/PlaybackSettingScreen.kt b/app/src/main/java/cc/tomko/outify/ui/screens/settings/PlaybackSettingScreen.kt
+index 4e3d4bf..2edb6fe 100644
+--- a/app/src/main/java/cc/tomko/outify/ui/screens/settings/PlaybackSettingScreen.kt
++++ b/app/src/main/java/cc/tomko/outify/ui/screens/settings/PlaybackSettingScreen.kt
+@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Box
+ import androidx.compose.material.icons.Icons
+ import androidx.compose.material.icons.automirrored.filled.VolumeDown
+ import androidx.compose.material.icons.filled.Cast
++import androidx.compose.material.icons.filled.DirectionsCar
+ import androidx.compose.material.icons.filled.FastForward
+ import androidx.compose.material.icons.filled.GraphicEq
+ import androidx.compose.material.icons.filled.Group
+@@ -310,6 +311,15 @@ fun PlaybackSettingScreen(
+                         )
+                     }
+                 }
++                entry {
++                    SwitchPreferenceEntry(
++                        title = { Text(stringResource(R.string.settings_android_auto_takeover)) },
++                        description = stringResource(R.string.settings_android_auto_takeover_desc),
++                        icon = { Icon(Icons.Default.DirectionsCar, contentDescription = null) },
++                        onCheckedChange = { viewModel.setAndroidAutoTakeover(it) },
++                        isChecked = settings.androidAutoTakeover,
++                    )
++                }
+             }
+         }
+     }
+diff --git a/app/src/main/java/cc/tomko/outify/ui/viewmodel/settings/PlaybackSettingViewModel.kt b/app/src/main/java/cc/tomko/outify/ui/viewmodel/settings/PlaybackSettingViewModel.kt
+index 200aeb9..15f51cc 100644
+--- a/app/src/main/java/cc/tomko/outify/ui/viewmodel/settings/PlaybackSettingViewModel.kt
++++ b/app/src/main/java/cc/tomko/outify/ui/viewmodel/settings/PlaybackSettingViewModel.kt
+@@ -88,6 +88,12 @@ class PlaybackSettingViewModel @Inject constructor(
+         }
+     }
+ 
++    fun setAndroidAutoTakeover(enabled: Boolean) {
++        viewModelScope.launch {
++            settingsRepository.setAndroidAutoTakeover(enabled)
++        }
++    }
++
+     fun setRomanizeLyrics(enabled: Boolean) {
+         viewModelScope.launch {
+             settingsRepository.setRomanizeLyrics(enabled)
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index e748c49..5272a59 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -404,6 +404,10 @@
+     <string name="settings_auto_transfer">Auto transfer</string>
+     <string name="settings_smart_transfer">Smart transfer</string>
+     <string name="settings_smart_transfer_desc">On startup or reconnect, transfer playback to Outify only when you are not in a Jam and no other device is active.</string>
++    <string name="settings_android_auto_takeover">Take over from Android Auto</string>
++    <string name="settings_android_auto_takeover_desc">When you press play on this app in Android Auto while Spotify plays elsewhere, move playback here.</string>
++    <string name="media_take_over">Take over from Spotify</string>
++    <string name="media_take_over_subtitle">Play here instead of on the Spotify app</string>
+     <string name="settings_romanize">Romanize lyrics</string>
+     <string name="settings_lyrics_fallback">Fallback lyrics from LRCLIB</string>
+     <string name="settings_advanced">Advanced settings</string>
+diff --git a/app/src/main/res/xml/automotive_app_desc.xml b/app/src/main/res/xml/automotive_app_desc.xml
+new file mode 100644
+index 0000000..e64f442
+--- /dev/null
++++ b/app/src/main/res/xml/automotive_app_desc.xml
+@@ -0,0 +1,4 @@
++<?xml version="1.0" encoding="utf-8"?>
++<automotiveApp>
++    <uses name="media" />
++</automotiveApp>
+diff --git a/app/src/test/java/cc/tomko/outify/auto/TakeoverRunnerTest.kt b/app/src/test/java/cc/tomko/outify/auto/TakeoverRunnerTest.kt
+new file mode 100644
+index 0000000..e8a056e
+--- /dev/null
++++ b/app/src/test/java/cc/tomko/outify/auto/TakeoverRunnerTest.kt
+@@ -0,0 +1,132 @@
++package cc.tomko.outify.auto
++
++import kotlinx.coroutines.ExperimentalCoroutinesApi
++import kotlinx.coroutines.async
++import kotlinx.coroutines.test.advanceUntilIdle
++import kotlinx.coroutines.test.runTest
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import kotlin.time.Duration
++
++/** Scripted Connect: each transfer either makes this device active or not. */
++private class FakePort(
++    var ready: Boolean = true,
++    var active: Boolean = false,
++    var playing: Boolean = false,
++    /** Result of each transfer in order; after the list runs out, transfers fail. */
++    val transferOutcomes: MutableList<Boolean> = mutableListOf(true),
++    /** Called after the first play, e.g. to let Spotify steal playback back. */
++    var afterPlay: (FakePort) -> Unit = {},
++) : TakeoverPort {
++    var transfers = 0
++    var plays = 0
++
++    override suspend fun awaitReady(timeout: Duration) = ready
++    override fun isLocalActive() = active
++    override fun isPlaying() = playing
++    override suspend fun transfer(): Boolean {
++        transfers++
++        active = transferOutcomes.removeFirstOrNull() ?: false
++        if (active) playing = false
++        return true
++    }
++
++    override suspend fun awaitLocalActive(timeout: Duration) = active
++    override suspend fun play(): Boolean {
++        plays++
++        playing = true
++        afterPlay(this)
++        afterPlay = {}
++        return true
++    }
++}
++
++@OptIn(ExperimentalCoroutinesApi::class)
++class TakeoverRunnerTest {
++    @Test
++    fun `takes over with one transfer and starts playing`() = runTest {
++        val port = FakePort()
++        val result = TakeoverRunner(port).run()
++
++        assertEquals(TakeoverResult.TookOver(retried = false), result)
++        assertEquals(1, port.transfers)
++        assertEquals(1, port.plays)
++    }
++
++    @Test
++    fun `takes playback back once when Spotify grabs it right after`() = runTest {
++        val port = FakePort(
++            transferOutcomes = mutableListOf(true, true),
++            afterPlay = { it.active = false; it.playing = false },
++        )
++        val result = TakeoverRunner(port).run()
++
++        assertEquals(TakeoverResult.TookOver(retried = true), result)
++        assertEquals(2, port.transfers)
++        assertTrue(port.active)
++        assertTrue(port.playing)
++    }
++
++    @Test
++    fun `retries a first transfer that does not activate this device`() = runTest {
++        val port = FakePort(transferOutcomes = mutableListOf(false, true))
++        val result = TakeoverRunner(port).run()
++
++        assertEquals(TakeoverResult.TookOver(retried = true), result)
++        assertEquals(2, port.transfers)
++    }
++
++    @Test
++    fun `never transfers more than twice`() = runTest {
++        val port = FakePort(transferOutcomes = mutableListOf(false, false, true))
++        val result = TakeoverRunner(port).run()
++
++        assertTrue(result is TakeoverResult.Failed)
++        assertEquals(2, port.transfers)
++        assertEquals(0, port.plays)
++    }
++
++    @Test
++    fun `does not transfer when already active, only resumes`() = runTest {
++        val port = FakePort(active = true)
++        val result = TakeoverRunner(port).run()
++
++        assertEquals(TakeoverResult.AlreadyActive, result)
++        assertEquals(0, port.transfers)
++        assertEquals(1, port.plays)
++    }
++
++    @Test
++    fun `fails without touching playback when Connect is not ready`() = runTest {
++        val port = FakePort(ready = false)
++        val result = TakeoverRunner(port).run()
++
++        assertTrue(result is TakeoverResult.Failed)
++        assertEquals(0, port.transfers)
++    }
++
++    @Test
++    fun `a second request while one runs is dropped`() = runTest {
++        val port = FakePort()
++        val runner = TakeoverRunner(port)
++        val first = async { runner.run() }
++        val second = async { runner.run() }
++        advanceUntilIdle()
++
++        assertEquals(TakeoverResult.TookOver(retried = false), first.await())
++        assertEquals(TakeoverResult.Busy, second.await())
++        assertEquals(1, port.transfers)
++    }
++
++    @Test
++    fun `play press takes over only from the car, while remote, and when it means play`() {
++        assertTrue(shouldTakeOverOnPlayPress(true, true, false, false))
++        // Pausing Spotify from the car must still pause it.
++        assertFalse(shouldTakeOverOnPlayPress(true, true, false, true))
++        assertFalse(shouldTakeOverOnPlayPress(true, false, false, false))
++        assertFalse(shouldTakeOverOnPlayPress(true, true, true, false))
++        assertFalse(shouldTakeOverOnPlayPress(false, true, false, false))
++    }
++}
+-- 
+2.56.1.windows.2
+
