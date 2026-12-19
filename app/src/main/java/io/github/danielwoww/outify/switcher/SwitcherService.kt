@@ -75,7 +75,18 @@ class SwitcherService : MediaLibraryService() {
     /** Connects to [mod] (waking it) and shows its playback, reusing a live connection. */
     private suspend fun linkFor(mod: Mod): ModLink = linkMutex.withLock {
         link?.takeIf { it.mod.packageName == mod.packageName && it.controller.isConnected }?.let { return it }
-        val fresh = ModLink.connect(this, mod)
+        var created: ModLink? = null
+        val fresh = ModLink.connect(this, mod) {
+            // Back to the idle player, so Android Auto never controls a dead session.
+            scope.launch {
+                if (link != null && link === created) {
+                    Log.i(TAG, "${mod.packageName} disconnected")
+                    link = null
+                    session.player = idlePlayer
+                }
+            }
+        }
+        created = fresh
         if (!fresh.supportsSwitcher) {
             fresh.release()
             throw IllegalStateException(getString(R.string.error_mod_outdated, mod.label))

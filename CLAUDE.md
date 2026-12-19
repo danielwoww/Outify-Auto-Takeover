@@ -39,12 +39,18 @@ Build: `./gradlew :app:assembleDebug` (unset `ANDROID_HOME` if Gradle complains 
 1. Install the Karaoke mod built from `feature/switcher-commands`, and `app/build/outputs/apk/debug/app-debug.apk` from this repo.
 2. Android Auto may need *Unknown sources* (AA settings → tap Version 10× → ⋮ → Developer settings).
 3. `adb logcat -s Switcher ModLink SwitcherBridge`
-4. Cases:
+4. Cases, riskiest first:
+   - **Karaoke force-stopped, screen off, Spotify app playing → tap Outify Karaoke in AA.** This tests waking.
+     A mod woken by another app counts as a background app, and Android 12+ may refuse its foreground start
+     (look for `foreground service start not allowed` in logcat). If it plays but stops after a while, that's the cause.
    - Spotify app playing → Outify Switch → Devices → Outify Karaoke: the same song continues on Karaoke.
    - Nothing playing, Karaoke closed → tap Outify Karaoke: Karaoke wakes and starts its last playback.
    - Karaoke playing → tap the phone's Spotify device: playback moves back.
    - The player screen shows the song and play/pause works for whichever device plays.
-5. Open question: whether the mods can be hidden from Android Auto, so that only Outify Switch shows up.
+5. **Known gap: Android Auto will still list Karaoke and Nightcore next to Outify Switch.** That's probably
+   because their manifests declare `android.media.browse.MediaBrowserService`, which Bluetooth and system media
+   resumption also use. A test build of the mod without it would show whether the extra entries go away. Also watch whether
+   AA's player jumps to the mod's own entry once the mod plays.
 
 ## History
 The first attempt, the takeover built into the Karaoke mod, is on branch `mod-patch-karaoke`.

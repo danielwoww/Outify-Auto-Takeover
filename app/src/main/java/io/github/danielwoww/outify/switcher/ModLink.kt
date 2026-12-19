@@ -69,9 +69,14 @@ class ModLink private constructor(val mod: Mod, val controller: MediaController)
         // Waking a mod and starting Connect can take a while; transfers have their own 30 s limit.
         private val COMMAND_TIMEOUT = 45.seconds
 
-        suspend fun connect(context: Context, mod: Mod): ModLink {
+        /** [onDisconnected] runs when the mod's session goes away (its process died or it was stopped). */
+        suspend fun connect(context: Context, mod: Mod, onDisconnected: () -> Unit = {}): ModLink {
             val token = SessionToken(context, ComponentName(mod.packageName, mod.serviceClass))
-            val future = MediaController.Builder(context, token).buildAsync()
+            val future = MediaController.Builder(context, token)
+                .setListener(object : MediaController.Listener {
+                    override fun onDisconnected(controller: MediaController) = onDisconnected()
+                })
+                .buildAsync()
             val controller = try {
                 withTimeout(CONNECT_TIMEOUT) { future.await() }
             } catch (e: Exception) {
