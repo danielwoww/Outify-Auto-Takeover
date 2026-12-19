@@ -23,8 +23,11 @@ between Spotify Connect devices: the Outify mods (Karaoke, Nightcore) and anythi
 - Switching between the Spotify devices and the Karaoke mod works cleanly.
 - It also works with the Karaoke mod closed in the background: the switch wakes it.
 
-**Karaoke test build:** branch `test/no-media-browser` in Karaokify. It drops `android.media.browse.MediaBrowserService`, and Karaoke no longer appears
-in that service query. **Not yet tried in Android Auto.**
+**Mod side:**
+- **Karaoke:** merged in danielwoww/Outify-Karaoke-Mod#1 (switcher commands, and no `MediaBrowserService` action, so it's hidden from Android Auto).
+- **Nightcore:** the same change is in danielwoww/Outify-Nightcore-Mod#3. It builds and its tests pass, but it hasn't been tried on the phone yet.
+
+**Not yet tried in Android Auto.**
 
 ## How it works
 **This app, Outify Switch** (`io.github.danielwoww.outify.switcher`, about 4 MB, no Spotify code or login of its own):
