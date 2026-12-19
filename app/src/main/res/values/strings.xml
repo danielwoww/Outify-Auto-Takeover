@@ -12,4 +12,6 @@
     <string name="error_no_mods">No Outify mod is installed (Karaoke or Nightcore).</string>
     <string name="intro">Outify Switch is used from Android Auto: open it there, go to Devices and pick where Spotify should play. Picking an Outify mod wakes it and moves what is playing to it.</string>
     <string name="mods_found">Outify mods found: %1$d</string>
+    <string name="refresh">Refresh devices</string>
+    <string name="loading">Loading devices… (this wakes the last used mod)</string>
 </resources>
