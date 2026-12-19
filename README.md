@@ -18,20 +18,33 @@ between Spotify Connect devices: the Outify mods (Karaoke, Nightcore) and anythi
 - The mods already have the pieces: device roster (`SpClient.getDevices()`), transfer to any device
   (`SpClient.transferPlaybackDevice`) and pull-to-self (`Spirc.transfer()`). They have no Web API fallback by design.
 
-## Plan
-1. **This app**: a Media3 `MediaLibraryService` declared for Android Auto.
-   - Browse root: **Devices**. It lists the Connect devices plus the installed Outify mods, including sleeping ones,
-     found by package query.
-   - Tap a mod: bind its media session (wakes it) → send `take_over_playback` → the mod waits for Connect, then transfers to itself.
-     If there's nothing to transfer, it loads and plays.
-   - Tap another device: ask an awake mod to transfer playback there.
-   - The player screen mirrors the session of the mod that's playing (forwards play/pause/next/prev and metadata).
-2. **Small change in each mod**: accept custom commands from this app only (check the caller package/signature):
-   `take_over_playback`, `get_devices`, `transfer_to(deviceId)`. No Android Auto UI in the mods.
-3. Open question: whether the mods can be hidden from Android Auto while still offering media controls to the system and Bluetooth.
-   To be checked in the car.
+## How it works (built 2026-12-19, not yet tested on a phone)
+**This app, Outify Switch** (`io.github.danielwoww.outify.switcher`, about 4 MB, no Spotify code or login of its own):
+- **Android Auto browse list:** **Devices**, which shows the installed Outify mods (even when asleep) and then the other Spotify Connect devices.
+  The list comes from the last used mod, which is woken to read it.
+- **Tap a mod:** connects to its media session, which wakes it, then sends `TAKE_OVER`. The mod moves the current session (same track, position and queue) to itself.
+  If nothing plays anywhere, it resumes its last played context, or liked songs.
+- **Tap another device:** the last used mod moves playback there (`TRANSFER_TO`).
+- **One player screen:** the player mirrors the connected mod's session. That session itself mirrors the Spotify app or speaker when one of those plays.
+- **No second notification:** this app plays no audio itself, so the mod shows the only playback notification.
 
-Device list source (to confirm): from the mods (recommended, no Spotify developer app) or from the Spotify Web API (needs its own developer app and login).
+**The mod side** (`SwitcherBridge` + `TakeoverRunner`) is on branch `feature/switcher-commands` in `C:\Projects\Karaokify`, which is **not pushed**.
+The mod accepts `outify.switcher.TAKE_OVER`, `GET_DEVICES` and `TRANSFER_TO` only from the switcher's package.
+After a take over it re-checks for 2.5 s and takes playback back once if Spotify grabs it.
+**Nightcore doesn't have it yet.** The mod change is also kept as `mod-side/0001-switcher-commands-karaoke.patch` (`git am` on Karaokify `master`).
+
+Build: `./gradlew :app:assembleDebug` (unset `ANDROID_HOME` if Gradle complains about two SDK paths).
+
+## Testing on the phone
+1. Install the Karaoke mod built from `feature/switcher-commands`, and `app/build/outputs/apk/debug/app-debug.apk` from this repo.
+2. Android Auto may need *Unknown sources* (AA settings → tap Version 10× → ⋮ → Developer settings).
+3. `adb logcat -s Switcher ModLink SwitcherBridge`
+4. Cases:
+   - Spotify app playing → Outify Switch → Devices → Outify Karaoke: the same song continues on Karaoke.
+   - Nothing playing, Karaoke closed → tap Outify Karaoke: Karaoke wakes and starts its last playback.
+   - Karaoke playing → tap the phone's Spotify device: playback moves back.
+   - The player screen shows the song and play/pause works for whichever device plays.
+5. Open question: whether the mods can be hidden from Android Auto, so that only Outify Switch shows up.
 
 ## History
 The first attempt, the takeover built into the Karaoke mod, is on branch `mod-patch-karaoke`.

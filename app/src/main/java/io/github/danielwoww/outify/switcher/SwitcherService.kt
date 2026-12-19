@@ -1,0 +1,239 @@
+package io.github.danielwoww.outify.switcher
+
+import android.app.PendingIntent
+import android.content.Intent
+import android.os.Bundle
+import android.util.Log
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.session.LibraryResult
+import androidx.media3.session.MediaLibraryService
+import androidx.media3.session.MediaSession
+import androidx.media3.session.SessionError
+import com.google.common.collect.ImmutableList
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.guava.future
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+/**
+ * The one media app picked in Android Auto. Lists the Outify mods and the other
+ * Spotify Connect devices; picking one moves playback there, waking a mod if needed.
+ */
+@UnstableApi
+class SwitcherService : MediaLibraryService() {
+    private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
+    private val linkMutex = Mutex()
+    private lateinit var session: MediaLibrarySession
+    private lateinit var idlePlayer: IdlePlayer
+    private var link: ModLink? = null
+
+    /** Shown under the list items after a failed switch, until the next one. */
+    private var lastError: String? = null
+    private var busyWith: String? = null
+
+    private val prefs by lazy { getSharedPreferences("switcher", MODE_PRIVATE) }
+
+    override fun onCreate() {
+        super.onCreate()
+        idlePlayer = IdlePlayer(getString(R.string.pick_device)) {
+            scope.launch { lastMod()?.let { switchTo(MediaIds.of(Target.OfMod(it, false))) } }
+        }
+        session = MediaLibrarySession.Builder(this, idlePlayer, Callback())
+            .setSessionActivity(
+                PendingIntent.getActivity(
+                    this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+                )
+            )
+            .build()
+    }
+
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession = session
+
+    /** The mod shows its own playback notification; this app plays nothing itself. */
+    override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) = Unit
+
+    override fun onDestroy() {
+        link?.release()
+        link = null
+        session.release()
+        idlePlayer.release()
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun lastMod(mods: List<Mod> = findMods(this)): Mod? =
+        mods.firstOrNull { it.packageName == prefs.getString(KEY_LAST_MOD, null) } ?: mods.firstOrNull()
+
+    /** Connects to [mod] (waking it) and shows its playback, reusing a live connection. */
+    private suspend fun linkFor(mod: Mod): ModLink = linkMutex.withLock {
+        link?.takeIf { it.mod.packageName == mod.packageName && it.controller.isConnected }?.let { return it }
+        val fresh = ModLink.connect(this, mod)
+        if (!fresh.supportsSwitcher) {
+            fresh.release()
+            throw IllegalStateException(getString(R.string.error_mod_outdated, mod.label))
+        }
+        val old = link
+        link = fresh
+        session.player = MirrorPlayer(fresh.controller)
+        old?.release()
+        fresh
+    }
+
+    private suspend fun loadTargets(): List<Target> {
+        val mods = findMods(this)
+        val asked = lastMod(mods) ?: return emptyList()
+        val roster = try {
+            val extras = linkFor(asked).send(Protocol.GET_DEVICES).getOrThrow()
+            extras.getString(Protocol.EXTRA_DEVICES_JSON)?.let(::parseRoster)
+        } catch (e: Exception) {
+            Log.w(TAG, "device list from ${asked.packageName} failed", e)
+            lastError = e.message
+            null
+        }
+        return buildTargets(mods, asked, roster)
+    }
+
+    private suspend fun switchTo(mediaId: String) {
+        val mods = findMods(this)
+        busyWith = mediaId
+        lastError = null
+        refreshList()
+        try {
+            val modPackage = MediaIds.modPackage(mediaId)
+            val deviceId = MediaIds.deviceId(mediaId)
+            when {
+                modPackage != null -> {
+                    val mod = mods.firstOrNull { it.packageName == modPackage }
+                        ?: throw IllegalStateException(getString(R.string.error_mod_missing))
+                    val result = linkFor(mod).send(Protocol.TAKE_OVER).getOrThrow()
+                    prefs.edit().putString(KEY_LAST_MOD, mod.packageName).apply()
+                    Log.i(TAG, "${mod.label}: ${result.getString(Protocol.EXTRA_RESULT)}")
+                }
+
+                deviceId != null -> {
+                    val mod = lastMod(mods) ?: throw IllegalStateException(getString(R.string.error_no_mods))
+                    linkFor(mod).send(
+                        Protocol.TRANSFER_TO,
+                        Bundle().apply { putString(Protocol.ARG_DEVICE_ID, deviceId) },
+                    ).getOrThrow()
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "switch to $mediaId failed", e)
+            lastError = e.message ?: e.javaClass.simpleName
+        } finally {
+            busyWith = null
+            refreshList()
+        }
+    }
+
+    private fun refreshList() {
+        session.notifyChildrenChanged(MediaIds.DEVICES, Int.MAX_VALUE, null)
+    }
+
+    private fun Target.toMediaItem(): MediaItem {
+        val id = MediaIds.of(this)
+        val subtitle = when {
+            busyWith == id -> getString(R.string.status_switching)
+            this is Target.OfMod && isActive -> getString(R.string.status_playing_here)
+            this is Target.OfDevice && device.isActive -> getString(R.string.status_playing_here)
+            lastError != null -> lastError
+            this is Target.OfMod -> getString(R.string.status_tap_mod)
+            else -> getString(R.string.status_tap_device)
+        }
+        return MediaItem.Builder()
+            .setMediaId(id)
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(title)
+                    .setSubtitle(subtitle)
+                    .setIsPlayable(true)
+                    .setIsBrowsable(false)
+                    .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
+                    .build()
+            )
+            .build()
+    }
+
+    private fun folder(id: String, title: String) = MediaItem.Builder()
+        .setMediaId(id)
+        .setMediaMetadata(
+            MediaMetadata.Builder()
+                .setTitle(title)
+                .setIsPlayable(false)
+                .setIsBrowsable(true)
+                .setMediaType(MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
+                .build()
+        )
+        .build()
+
+    private inner class Callback : MediaLibrarySession.Callback {
+        override fun onGetLibraryRoot(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            params: LibraryParams?,
+        ): ListenableFuture<LibraryResult<MediaItem>> =
+            Futures.immediateFuture(LibraryResult.ofItem(folder(MediaIds.ROOT, getString(R.string.app_name)), params))
+
+        override fun onGetChildren(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            parentId: String,
+            page: Int,
+            pageSize: Int,
+            params: LibraryParams?,
+        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = when (parentId) {
+            // Android Auto shows only browsable items at the root, as tabs.
+            MediaIds.ROOT -> Futures.immediateFuture(
+                LibraryResult.ofItemList(listOf(folder(MediaIds.DEVICES, getString(R.string.devices))), params)
+            )
+
+            MediaIds.DEVICES -> scope.future {
+                LibraryResult.ofItemList(loadTargets().map { it.toMediaItem() }, params)
+            }
+
+            else -> Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
+        }
+
+        /** A tap on a device: switch, and fail the request so no queue is replaced. */
+        override fun onSetMediaItems(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            mediaItems: MutableList<MediaItem>,
+            startIndex: Int,
+            startPositionMs: Long,
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+            mediaItems.firstOrNull()?.mediaId?.let { id -> scope.launch { switchTo(id) } }
+            return Futures.immediateFailedFuture(UnsupportedOperationException("switching, not queueing"))
+        }
+
+        override fun onAddMediaItems(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            mediaItems: MutableList<MediaItem>,
+        ): ListenableFuture<MutableList<MediaItem>> {
+            mediaItems.firstOrNull()?.mediaId?.let { id -> scope.launch { switchTo(id) } }
+            return Futures.immediateFailedFuture(UnsupportedOperationException("switching, not queueing"))
+        }
+
+        override fun onPlaybackResumption(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            isForPlayback: Boolean,
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> =
+            Futures.immediateFailedFuture(UnsupportedOperationException("pick a device instead"))
+    }
+
+    companion object {
+        private const val TAG = "Switcher"
+        private const val KEY_LAST_MOD = "last_mod"
+    }
+}

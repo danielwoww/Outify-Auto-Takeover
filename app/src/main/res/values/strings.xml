@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Outify Switch</string>
+    <string name="devices">Devices</string>
+    <string name="pick_device">Pick a device under Devices</string>
+    <string name="status_playing_here">Playing here</string>
+    <string name="status_switching">Switching…</string>
+    <string name="status_tap_mod">Tap to play here (wakes the app)</string>
+    <string name="status_tap_device">Tap to play here</string>
+    <string name="error_mod_outdated">%1$s needs the update with switcher support</string>
+    <string name="error_mod_missing">That app is no longer installed</string>
+    <string name="error_no_mods">No Outify mod is installed (Karaoke or Nightcore).</string>
+    <string name="intro">Outify Switch is used from Android Auto: open it there, go to Devices and pick where Spotify should play. Picking an Outify mod wakes it and moves what is playing to it.</string>
+    <string name="mods_found">Outify mods found: %1$d</string>
+</resources>

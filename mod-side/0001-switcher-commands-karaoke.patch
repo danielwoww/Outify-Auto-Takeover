@@ -1,0 +1,522 @@
+From b774acd6e7ac54d3b689a793166c9d4c522f51ef Mon Sep 17 00:00:00 2001
+From: danielwoww <120551947+danielwoww@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 17:57:34 +0100
+Subject: [PATCH] Accept switcher commands from Outify Switch (Android Auto
+ device switcher)
+
+Take over (keeping what plays, or resuming the last playback when nothing
+plays anywhere), list Connect devices, and transfer to a device. Only the
+switcher's package may send them.
+---
+ .../cc/tomko/outify/auto/SwitcherBridge.kt    | 184 ++++++++++++++++++
+ .../cc/tomko/outify/auto/TakeoverRunner.kt    | 108 ++++++++++
+ .../services/MediaLibrarySessionCallback.kt   |   6 +-
+ .../tomko/outify/auto/TakeoverRunnerTest.kt   | 152 +++++++++++++++
+ 4 files changed, 449 insertions(+), 1 deletion(-)
+ create mode 100644 app/src/main/java/cc/tomko/outify/auto/SwitcherBridge.kt
+ create mode 100644 app/src/main/java/cc/tomko/outify/auto/TakeoverRunner.kt
+ create mode 100644 app/src/test/java/cc/tomko/outify/auto/TakeoverRunnerTest.kt
+
+diff --git a/app/src/main/java/cc/tomko/outify/auto/SwitcherBridge.kt b/app/src/main/java/cc/tomko/outify/auto/SwitcherBridge.kt
+new file mode 100644
+index 0000000..57ceb62
+--- /dev/null
++++ b/app/src/main/java/cc/tomko/outify/auto/SwitcherBridge.kt
+@@ -0,0 +1,184 @@
++package cc.tomko.outify.auto
++
++import android.os.Bundle
++import android.util.Log
++import androidx.media3.session.MediaSession
++import androidx.media3.session.SessionCommand
++import androidx.media3.session.SessionCommands
++import androidx.media3.session.SessionError
++import androidx.media3.session.SessionResult
++import cc.tomko.outify.core.SpClient
++import cc.tomko.outify.core.connect.NativeConnectDevicesClient
++import cc.tomko.outify.core.model.OutifyUri
++import cc.tomko.outify.core.spirc.SpircWrapper
++import cc.tomko.outify.data.repository.SettingsRepository
++import cc.tomko.outify.playback.PlaybackStateHolder
++import cc.tomko.outify.playback.model.PlaybackOwner
++import cc.tomko.outify.playback.model.PlaybackState
++import com.google.common.util.concurrent.ListenableFuture
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.flow.first
++import kotlinx.coroutines.guava.future
++import kotlinx.coroutines.withContext
++import kotlinx.coroutines.withTimeoutOrNull
++import javax.inject.Inject
++import javax.inject.Singleton
++import kotlin.time.Duration
++import kotlin.time.Duration.Companion.seconds
++
++/**
++ * Commands for Outify Auto Takeover, the separate Android Auto app that switches
++ * Spotify playback between Connect devices. That app binds this app's media
++ * session (which also wakes this app and its Connect device) and sends these.
++ *
++ * Only the switcher's package may send them.
++ */
++object SwitcherProtocol {
++    const val SWITCHER_PACKAGE = "io.github.danielwoww.outify.switcher"
++
++    /** Move playback here, keeping what plays. Result extra [EXTRA_RESULT]. */
++    const val TAKE_OVER = "outify.switcher.TAKE_OVER"
++
++    /** Result extra [EXTRA_DEVICES_JSON]: the Connect roster, as the in-app device picker sees it. */
++    const val GET_DEVICES = "outify.switcher.GET_DEVICES"
++
++    /** Arg [ARG_DEVICE_ID]: move playback to that Connect device. */
++    const val TRANSFER_TO = "outify.switcher.TRANSFER_TO"
++
++    const val ARG_DEVICE_ID = "device_id"
++    const val EXTRA_RESULT = "result"
++    const val EXTRA_DEVICES_JSON = "devices_json"
++    const val EXTRA_ERROR = "error"
++
++    val commands = listOf(TAKE_OVER, GET_DEVICES, TRANSFER_TO)
++}
++
++@Singleton
++class SwitcherBridge @Inject constructor(
++    private val spirc: SpircWrapper,
++    private val spClient: SpClient,
++    private val devicesClient: NativeConnectDevicesClient,
++    private val playbackStateHolder: PlaybackStateHolder,
++    private val settings: SettingsRepository,
++) {
++    private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
++
++    private val runner = TakeoverRunner(object : TakeoverPort {
++        override suspend fun awaitReady(timeout: Duration): Boolean =
++            spirc.isUsable || withTimeoutOrNull(timeout) { spirc.isUsableFlow.first { it } } != null
++
++        override fun isLocalActive(): Boolean = playbackStateHolder.state.value.isLocallyActive()
++
++        override fun isPlaying(): Boolean = playbackStateHolder.state.value.isPlaying
++
++        // Unknown counts as "something is playing": a failed transfer is safer than
++        // replacing someone's queue with the last playlist.
++        override suspend fun anyDeviceActive(): Boolean =
++            runCatching { spirc.hasActiveDevice() }.getOrDefault(true)
++
++        override suspend fun transfer(): Boolean = withContext(Dispatchers.IO) { spirc.transfer() }
++
++        override suspend fun loadLast(): Boolean {
++            val context = settings.lastContextUri.first()?.let(::parseUri)
++            val track = settings.lastTrackUri.first()?.let(::parseUri)
++            return withContext(Dispatchers.Main) { spirc.load(context, track) }
++        }
++
++        override suspend fun awaitLocalActive(timeout: Duration): Boolean =
++            withTimeoutOrNull(timeout) {
++                playbackStateHolder.state.first { it.isLocallyActive() }
++            } != null
++
++        override suspend fun play(): Boolean = withContext(Dispatchers.Main) { spirc.playerPlay() }
++    })
++
++    fun isSwitcher(controller: MediaSession.ControllerInfo): Boolean =
++        controller.packageName == SwitcherProtocol.SWITCHER_PACKAGE
++
++    /** Adds the switcher commands for the switcher app only. */
++    fun sessionCommandsFor(
++        controller: MediaSession.ControllerInfo,
++        base: SessionCommands,
++    ): SessionCommands {
++        if (!isSwitcher(controller)) return base
++        return base.buildUpon().apply {
++            SwitcherProtocol.commands.forEach { add(SessionCommand(it, Bundle.EMPTY)) }
++        }.build()
++    }
++
++    /** Handles a switcher command, or returns null if it is not one. */
++    fun handle(
++        controller: MediaSession.ControllerInfo,
++        command: SessionCommand,
++        args: Bundle,
++    ): ListenableFuture<SessionResult>? {
++        if (command.customAction !in SwitcherProtocol.commands) return null
++        if (!isSwitcher(controller)) {
++            return scope.future { SessionResult(SessionError.ERROR_PERMISSION_DENIED) }
++        }
++        return scope.future {
++            try {
++                when (command.customAction) {
++                    SwitcherProtocol.TAKE_OVER -> {
++                        val result = runner.run(play = true)
++                        Log.i(TAG, "switcher take over: $result")
++                        ok(SwitcherProtocol.EXTRA_RESULT to result.toString())
++                            .takeUnless { result is TakeoverResult.Failed }
++                            ?: failure(result.toString())
++                    }
++
++                    SwitcherProtocol.GET_DEVICES -> {
++                        if (!spirc.isUsable &&
++                            withTimeoutOrNull(READY_TIMEOUT) { spirc.isUsableFlow.first { it } } == null
++                        ) {
++                            failure("Connect is not ready")
++                        } else {
++                            val json = withContext(Dispatchers.IO) { spClient.getDevices() }
++                            if (json == null) failure("No device list")
++                            else ok(SwitcherProtocol.EXTRA_DEVICES_JSON to json)
++                        }
++                    }
++
++                    SwitcherProtocol.TRANSFER_TO -> {
++                        val target = args.getString(SwitcherProtocol.ARG_DEVICE_ID)
++                        if (target.isNullOrBlank()) {
++                            failure("Missing device id")
++                        } else {
++                            val roster = devicesClient.devices()
++                            val session = roster.session ?: throw IllegalStateException("No playback session")
++                            devicesClient.transfer(target, session)
++                            ok()
++                        }
++                    }
++
++                    else -> failure("Unknown command")
++                }
++            } catch (e: Exception) {
++                Log.w(TAG, "switcher ${command.customAction} failed", e)
++                failure(e.message ?: e.javaClass.simpleName)
++            }
++        }
++    }
++
++    private fun ok(vararg extras: Pair<String, String>) = SessionResult(
++        SessionResult.RESULT_SUCCESS,
++        Bundle().apply { extras.forEach { (key, value) -> putString(key, value) } },
++    )
++
++    private fun failure(message: String) = SessionResult(
++        SessionError.ERROR_UNKNOWN,
++        Bundle().apply { putString(SwitcherProtocol.EXTRA_ERROR, message) },
++    )
++
++    private fun parseUri(uri: String): OutifyUri? = runCatching { OutifyUri.fromUriString(uri) }.getOrNull()
++
++    private fun PlaybackState.isLocallyActive() =
++        owner == PlaybackOwner.LOCAL && isActiveDevice
++
++    companion object {
++        private const val TAG = "SwitcherBridge"
++        private val READY_TIMEOUT = 20.seconds
++    }
++}
+diff --git a/app/src/main/java/cc/tomko/outify/auto/TakeoverRunner.kt b/app/src/main/java/cc/tomko/outify/auto/TakeoverRunner.kt
+new file mode 100644
+index 0000000..ddee9b1
+--- /dev/null
++++ b/app/src/main/java/cc/tomko/outify/auto/TakeoverRunner.kt
+@@ -0,0 +1,108 @@
++package cc.tomko.outify.auto
++
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.sync.Mutex
++import kotlin.time.Duration
++import kotlin.time.Duration.Companion.milliseconds
++import kotlin.time.Duration.Companion.seconds
++
++/**
++ * What the takeover needs from the app. Kept small so the logic can be tested
++ * without librespot.
++ */
++interface TakeoverPort {
++    /** Waits until the Connect runtime can take commands. */
++    suspend fun awaitReady(timeout: Duration): Boolean
++
++    /** True when this device owns Spotify playback. */
++    fun isLocalActive(): Boolean
++
++    fun isPlaying(): Boolean
++
++    /**
++     * Whether any Connect device holds a playback session (playing or paused).
++     * A transfer only works when one does.
++     */
++    suspend fun anyDeviceActive(): Boolean
++
++    /** Asks Spotify Connect to move the current session (track, position, queue) here. */
++    suspend fun transfer(): Boolean
++
++    /** Starts the last played context here, or liked songs. Used when nothing can be transferred. */
++    suspend fun loadLast(): Boolean
++
++    suspend fun awaitLocalActive(timeout: Duration): Boolean
++
++    suspend fun play(): Boolean
++}
++
++sealed interface TakeoverResult {
++    data object AlreadyActive : TakeoverResult
++    data class TookOver(val retried: Boolean) : TakeoverResult
++
++    /** Nothing was playing anywhere, so playback was started here. */
++    data object StartedFresh : TakeoverResult
++    data class Failed(val reason: String) : TakeoverResult
++
++    /** Another takeover was already running; this request was dropped. */
++    data object Busy : TakeoverResult
++}
++
++/**
++ * Moves Spotify playback to this device, keeping what plays.
++ *
++ * Spotify (the official app) tends to claim the Connect session right after the
++ * car connects, so after a successful transfer the runner waits [settleDelay] and
++ * takes playback back once if it was lost. It never transfers more than twice per run.
++ */
++class TakeoverRunner(
++    private val port: TakeoverPort,
++    private val readyTimeout: Duration = 20.seconds,
++    private val activeTimeout: Duration = 8.seconds,
++    private val settleDelay: Duration = 2_500.milliseconds,
++) {
++    private val mutex = Mutex()
++
++    suspend fun run(play: Boolean = true): TakeoverResult {
++        if (!mutex.tryLock()) return TakeoverResult.Busy
++        try {
++            if (!port.awaitReady(readyTimeout)) return TakeoverResult.Failed("Connect is not ready")
++
++            if (port.isLocalActive()) {
++                if (play && !port.isPlaying()) port.play()
++                return TakeoverResult.AlreadyActive
++            }
++
++            if (!port.anyDeviceActive()) {
++                if (!port.loadLast() || !port.awaitLocalActive(activeTimeout)) {
++                    return TakeoverResult.Failed("Could not start playback here")
++                }
++                return TakeoverResult.StartedFresh
++            }
++
++            var transfers = 0
++            suspend fun transferAndWait(): Boolean {
++                transfers++
++                return port.transfer() && port.awaitLocalActive(activeTimeout)
++            }
++
++            if (!transferAndWait() && !transferAndWait()) {
++                return TakeoverResult.Failed("Spotify did not hand playback over")
++            }
++            if (play && !port.isPlaying()) port.play()
++
++            if (transfers == 1) {
++                delay(settleDelay)
++                if (!port.isLocalActive()) {
++                    if (!transferAndWait()) {
++                        return TakeoverResult.Failed("Spotify took playback back")
++                    }
++                    if (play && !port.isPlaying()) port.play()
++                }
++            }
++            return TakeoverResult.TookOver(retried = transfers > 1)
++        } finally {
++            mutex.unlock()
++        }
++    }
++}
+diff --git a/app/src/main/java/cc/tomko/outify/services/MediaLibrarySessionCallback.kt b/app/src/main/java/cc/tomko/outify/services/MediaLibrarySessionCallback.kt
+index e83662a..307efa1 100644
+--- a/app/src/main/java/cc/tomko/outify/services/MediaLibrarySessionCallback.kt
++++ b/app/src/main/java/cc/tomko/outify/services/MediaLibrarySessionCallback.kt
+@@ -18,6 +18,7 @@ import androidx.media3.session.SessionResult
+ import cc.tomko.outify.ALBUM_COVER_URL
+ import cc.tomko.outify.MediaSessionConstants
+ import cc.tomko.outify.R
++import cc.tomko.outify.auto.SwitcherBridge
+ import cc.tomko.outify.core.SpClient
+ import cc.tomko.outify.core.model.CoverSize
+ import cc.tomko.outify.core.model.Track
+@@ -38,6 +39,7 @@ class MediaLibrarySessionCallback @Inject constructor(
+     @ApplicationContext private val context: Context,
+     private val spClient: SpClient,
+     private val spircController: SpircController,
++    private val switcherBridge: SwitcherBridge,
+ ) : MediaLibraryService.MediaLibrarySession.Callback {
+ 
+     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+@@ -54,7 +56,7 @@ class MediaLibrarySessionCallback @Inject constructor(
+     ): MediaSession.ConnectionResult {
+         val connectionResult = super.onConnect(session, controller)
+         return MediaSession.ConnectionResult.accept(
+-            connectionResult.availableSessionCommands
++            switcherBridge.sessionCommandsFor(controller, connectionResult.availableSessionCommands)
+                 .buildUpon()
+                 .add(MediaSessionConstants.CommandToggleLike)
+                 .add(MediaSessionConstants.CommandToggleStartRadio)
+@@ -108,6 +110,8 @@ class MediaLibrarySessionCallback @Inject constructor(
+         customCommand: SessionCommand,
+         args: Bundle
+     ): ListenableFuture<SessionResult> {
++        // Commands from Outify Auto Takeover, the Android Auto device switcher.
++        switcherBridge.handle(controller, customCommand, args)?.let { return it }
+         when (customCommand.customAction) {
+             MediaSessionConstants.ACTION_TOGGLE_LIKE -> toggleLike()
+             MediaSessionConstants.ACTION_TOGGLE_START_RADIO -> toggleStartRadio()
+diff --git a/app/src/test/java/cc/tomko/outify/auto/TakeoverRunnerTest.kt b/app/src/test/java/cc/tomko/outify/auto/TakeoverRunnerTest.kt
+new file mode 100644
+index 0000000..07974a4
+--- /dev/null
++++ b/app/src/test/java/cc/tomko/outify/auto/TakeoverRunnerTest.kt
+@@ -0,0 +1,152 @@
++package cc.tomko.outify.auto
++
++import kotlinx.coroutines.ExperimentalCoroutinesApi
++import kotlinx.coroutines.async
++import kotlinx.coroutines.test.advanceUntilIdle
++import kotlinx.coroutines.test.runTest
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import kotlin.time.Duration
++
++/** Scripted Connect: each transfer either makes this device active or not. */
++private class FakePort(
++    var ready: Boolean = true,
++    var active: Boolean = false,
++    var playing: Boolean = false,
++    /** Result of each transfer in order; after the list runs out, transfers fail. */
++    val transferOutcomes: MutableList<Boolean> = mutableListOf(true),
++    /** Called after the first play, e.g. to let Spotify steal playback back. */
++    var afterPlay: (FakePort) -> Unit = {},
++    /** Whether another device holds a session that can be transferred. */
++    var remoteSession: Boolean = true,
++) : TakeoverPort {
++    var transfers = 0
++    var plays = 0
++    var loads = 0
++
++    override suspend fun awaitReady(timeout: Duration) = ready
++    override fun isLocalActive() = active
++    override fun isPlaying() = playing
++    override suspend fun transfer(): Boolean {
++        transfers++
++        active = transferOutcomes.removeFirstOrNull() ?: false
++        if (active) playing = false
++        return true
++    }
++
++    override suspend fun anyDeviceActive() = remoteSession
++    override suspend fun loadLast(): Boolean {
++        loads++
++        active = true
++        playing = true
++        return true
++    }
++
++    override suspend fun awaitLocalActive(timeout: Duration) = active
++    override suspend fun play(): Boolean {
++        plays++
++        playing = true
++        afterPlay(this)
++        afterPlay = {}
++        return true
++    }
++}
++
++@OptIn(ExperimentalCoroutinesApi::class)
++class TakeoverRunnerTest {
++    @Test
++    fun `takes over with one transfer and starts playing`() = runTest {
++        val port = FakePort()
++        val result = TakeoverRunner(port).run()
++
++        assertEquals(TakeoverResult.TookOver(retried = false), result)
++        assertEquals(1, port.transfers)
++        assertEquals(1, port.plays)
++    }
++
++    @Test
++    fun `takes playback back once when Spotify grabs it right after`() = runTest {
++        val port = FakePort(
++            transferOutcomes = mutableListOf(true, true),
++            afterPlay = { it.active = false; it.playing = false },
++        )
++        val result = TakeoverRunner(port).run()
++
++        assertEquals(TakeoverResult.TookOver(retried = true), result)
++        assertEquals(2, port.transfers)
++        assertTrue(port.active)
++        assertTrue(port.playing)
++    }
++
++    @Test
++    fun `retries a first transfer that does not activate this device`() = runTest {
++        val port = FakePort(transferOutcomes = mutableListOf(false, true))
++        val result = TakeoverRunner(port).run()
++
++        assertEquals(TakeoverResult.TookOver(retried = true), result)
++        assertEquals(2, port.transfers)
++    }
++
++    @Test
++    fun `never transfers more than twice`() = runTest {
++        val port = FakePort(transferOutcomes = mutableListOf(false, false, true))
++        val result = TakeoverRunner(port).run()
++
++        assertTrue(result is TakeoverResult.Failed)
++        assertEquals(2, port.transfers)
++        assertEquals(0, port.plays)
++    }
++
++    @Test
++    fun `does not transfer when already active, only resumes`() = runTest {
++        val port = FakePort(active = true)
++        val result = TakeoverRunner(port).run()
++
++        assertEquals(TakeoverResult.AlreadyActive, result)
++        assertEquals(0, port.transfers)
++        assertEquals(1, port.plays)
++    }
++
++    @Test
++    fun `fails without touching playback when Connect is not ready`() = runTest {
++        val port = FakePort(ready = false)
++        val result = TakeoverRunner(port).run()
++
++        assertTrue(result is TakeoverResult.Failed)
++        assertEquals(0, port.transfers)
++    }
++
++    @Test
++    fun `a second request while one runs is dropped`() = runTest {
++        val port = FakePort()
++        val runner = TakeoverRunner(port)
++        val first = async { runner.run() }
++        val second = async { runner.run() }
++        advanceUntilIdle()
++
++        assertEquals(TakeoverResult.TookOver(retried = false), first.await())
++        assertEquals(TakeoverResult.Busy, second.await())
++        assertEquals(1, port.transfers)
++    }
++
++    @Test
++    fun `keeps what plays by transferring, never loading, when a session exists`() = runTest {
++        val port = FakePort(remoteSession = true)
++        TakeoverRunner(port).run()
++
++        assertEquals(1, port.transfers)
++        assertEquals(0, port.loads)
++    }
++
++    @Test
++    fun `starts the last playback here when nothing plays anywhere`() = runTest {
++        val port = FakePort(remoteSession = false)
++        val result = TakeoverRunner(port).run()
++
++        assertEquals(TakeoverResult.StartedFresh, result)
++        assertEquals(0, port.transfers)
++        assertEquals(1, port.loads)
++        assertTrue(port.active)
++    }
++}
+-- 
+2.56.1.windows.2
+
