@@ -35,8 +35,8 @@ class SwitcherService : MediaLibraryService() {
     private lateinit var idlePlayer: IdlePlayer
     private var link: ModLink? = null
 
-    /** Shown under the list items after a failed switch, until the next one. */
-    private var lastError: String? = null
+    /** Error per list item (media id), shown under that item until the next switch. */
+    private val errors = mutableMapOf<String, String>()
     private var busyWith: String? = null
 
     private val prefs by lazy { getSharedPreferences("switcher", MODE_PRIVATE) }
@@ -103,10 +103,11 @@ class SwitcherService : MediaLibraryService() {
         val asked = lastMod(mods) ?: return emptyList()
         val roster = try {
             val extras = linkFor(asked).send(Protocol.GET_DEVICES).getOrThrow()
+            errors.remove(MediaIds.of(Target.OfMod(asked, false)))
             extras.getString(Protocol.EXTRA_DEVICES_JSON)?.let(::parseRoster)
         } catch (e: Exception) {
             Log.w(TAG, "device list from ${asked.packageName} failed", e)
-            lastError = e.message
+            errors[MediaIds.of(Target.OfMod(asked, false))] = e.message ?: e.javaClass.simpleName
             null
         }
         return buildTargets(mods, asked, roster)
@@ -115,7 +116,7 @@ class SwitcherService : MediaLibraryService() {
     private suspend fun switchTo(mediaId: String) {
         val mods = findMods(this)
         busyWith = mediaId
-        lastError = null
+        errors.clear()
         refreshList()
         try {
             val modPackage = MediaIds.modPackage(mediaId)
@@ -139,7 +140,7 @@ class SwitcherService : MediaLibraryService() {
             }
         } catch (e: Exception) {
             Log.w(TAG, "switch to $mediaId failed", e)
-            lastError = e.message ?: e.javaClass.simpleName
+            errors[mediaId] = e.message ?: e.javaClass.simpleName
         } finally {
             busyWith = null
             refreshList()
@@ -156,7 +157,7 @@ class SwitcherService : MediaLibraryService() {
             busyWith == id -> getString(R.string.status_switching)
             this is Target.OfMod && isActive -> getString(R.string.status_playing_here)
             this is Target.OfDevice && device.isActive -> getString(R.string.status_playing_here)
-            lastError != null -> lastError
+            errors[id] != null -> errors[id]
             this is Target.OfMod -> getString(R.string.status_tap_mod)
             else -> getString(R.string.status_tap_device)
         }
