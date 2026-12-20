@@ -7,6 +7,9 @@
     <string name="status_switching">Switching…</string>
     <string name="status_tap_mod">Tap to play here (wakes the app)</string>
     <string name="status_tap_device">Tap to play here</string>
+    <string name="status_nothing_playing">Nothing is playing, so there is nothing to move</string>
+    <string name="status_did_not_take_over">Didn\'t take over playback. Open Spotify on it and try again</string>
+    <string name="status_restricted">Spotify may not allow switching to this device</string>
     <string name="error_mod_outdated">%1$s needs the update with switcher support</string>
     <string name="error_mod_missing">That app is no longer installed</string>
     <string name="error_no_mods">No Outify mod is installed (Karaoke or Nightcore).</string>

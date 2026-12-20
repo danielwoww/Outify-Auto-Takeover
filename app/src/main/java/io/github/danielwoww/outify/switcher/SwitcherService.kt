@@ -18,6 +18,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.guava.future
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -44,6 +46,8 @@ class SwitcherService : MediaLibraryService() {
     override fun onCreate() {
         super.onCreate()
         idlePlayer = IdlePlayer(getString(R.string.pick_device)) {
+            // A tap on a device is followed by play; that switch is already running.
+            if (busyWith != null) return@IdlePlayer
             scope.launch { lastMod()?.let { switchTo(MediaIds.of(Target.OfMod(it, false))) } }
         }
         session = MediaLibrarySession.Builder(this, idlePlayer, Callback())
@@ -104,14 +108,23 @@ class SwitcherService : MediaLibraryService() {
         val roster = try {
             val extras = linkFor(asked).send(Protocol.GET_DEVICES).getOrThrow()
             errors.remove(MediaIds.of(Target.OfMod(asked, false)))
-            extras.getString(Protocol.EXTRA_DEVICES_JSON)?.let(::parseRoster)
+            extras.getString(Protocol.EXTRA_DEVICES_JSON)
+                ?.also { Log.i(TAG, "roster from ${asked.packageName}: $it") }
+                ?.let(::parseRoster)
         } catch (e: Exception) {
             Log.w(TAG, "device list from ${asked.packageName} failed", e)
             errors[MediaIds.of(Target.OfMod(asked, false))] = e.message ?: e.javaClass.simpleName
             null
         }
-        return buildTargets(mods, asked, roster)
+        val phoneName = runCatching {
+            android.provider.Settings.Global.getString(contentResolver, android.provider.Settings.Global.DEVICE_NAME)
+        }.getOrNull()
+        return buildTargets(mods, asked, roster, phoneName)
     }
+
+    private suspend fun roster(link: ModLink): Roster? = runCatching {
+        link.send(Protocol.GET_DEVICES).getOrThrow().getString(Protocol.EXTRA_DEVICES_JSON)?.let(::parseRoster)
+    }.onFailure { Log.w(TAG, "device list failed", it) }.getOrNull()
 
     private suspend fun switchTo(mediaId: String) {
         val mods = findMods(this)
@@ -125,17 +138,34 @@ class SwitcherService : MediaLibraryService() {
                 modPackage != null -> {
                     val mod = mods.firstOrNull { it.packageName == modPackage }
                         ?: throw IllegalStateException(getString(R.string.error_mod_missing))
-                    val result = linkFor(mod).send(Protocol.TAKE_OVER).getOrThrow()
+                    // Before linking: the list refresh above reads the device list from the
+                    // last mod, and must not link (and mirror) the previous mod meanwhile.
                     prefs.edit().putString(KEY_LAST_MOD, mod.packageName).apply()
+                    val result = linkFor(mod).send(Protocol.TAKE_OVER).getOrThrow()
                     Log.i(TAG, "${mod.label}: ${result.getString(Protocol.EXTRA_RESULT)}")
                 }
 
                 deviceId != null -> {
                     val mod = lastMod(mods) ?: throw IllegalStateException(getString(R.string.error_no_mods))
-                    linkFor(mod).send(
+                    val link = linkFor(mod)
+                    // A transfer moves what plays; with nothing playing there is nothing to move.
+                    if (roster(link)?.isPlaying == false) {
+                        Log.i(TAG, "transfer to $deviceId skipped: nothing is playing")
+                        errors[mediaId] = getString(R.string.status_nothing_playing)
+                        return
+                    }
+                    link.send(
                         Protocol.TRANSFER_TO,
                         Bundle().apply { putString(Protocol.ARG_DEVICE_ID, deviceId) },
                     ).getOrThrow()
+                    // Spotify accepting the command doesn't mean the device took playback
+                    // (an idle Spotify app may ignore it). Check that it did.
+                    val tookOver = withTimeoutOrNull(TRANSFER_CHECK_MS) {
+                        while (roster(link)?.activeDeviceId != deviceId) delay(500)
+                        true
+                    } ?: false
+                    Log.i(TAG, "transfer to $deviceId via ${mod.packageName}: tookOver=$tookOver")
+                    if (!tookOver) errors[mediaId] = getString(R.string.status_did_not_take_over)
                 }
             }
         } catch (e: Exception) {
@@ -149,6 +179,7 @@ class SwitcherService : MediaLibraryService() {
 
     private fun refreshList() {
         session.notifyChildrenChanged(MediaIds.DEVICES, Int.MAX_VALUE, null)
+        session.notifyChildrenChanged(MediaIds.SUGGESTED_ROOT, Int.MAX_VALUE, null)
     }
 
     private fun Target.toMediaItem(): MediaItem {
@@ -158,6 +189,7 @@ class SwitcherService : MediaLibraryService() {
             this is Target.OfMod && isActive -> getString(R.string.status_playing_here)
             this is Target.OfDevice && device.isActive -> getString(R.string.status_playing_here)
             errors[id] != null -> errors[id]
+            this is Target.OfDevice && device.isRestricted -> getString(R.string.status_restricted)
             this is Target.OfMod -> getString(R.string.status_tap_mod)
             else -> getString(R.string.status_tap_device)
         }
@@ -192,8 +224,17 @@ class SwitcherService : MediaLibraryService() {
             session: MediaLibrarySession,
             browser: MediaSession.ControllerInfo,
             params: LibraryParams?,
-        ): ListenableFuture<LibraryResult<MediaItem>> =
-            Futures.immediateFuture(LibraryResult.ofItem(folder(MediaIds.ROOT, getString(R.string.app_name)), params))
+        ): ListenableFuture<LibraryResult<MediaItem>> {
+            Log.i(
+                TAG,
+                "root for ${browser.packageName}: suggested=${params?.isSuggested} recent=${params?.isRecent} " +
+                    "extras=${params?.extras?.keySet()}",
+            )
+            // Android Auto's media card (next to the map) asks for a "suggested" root and
+            // shows its playable children; give it the devices directly.
+            val id = if (params?.isSuggested == true) MediaIds.SUGGESTED_ROOT else MediaIds.ROOT
+            return Futures.immediateFuture(LibraryResult.ofItem(folder(id, getString(R.string.app_name)), params))
+        }
 
         override fun onGetChildren(
             session: MediaLibrarySession,
@@ -202,20 +243,27 @@ class SwitcherService : MediaLibraryService() {
             page: Int,
             pageSize: Int,
             params: LibraryParams?,
-        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = when (parentId) {
+        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = when (parentId.also {
+            Log.i(TAG, "children of $it for ${browser.packageName}")
+        }) {
             // Android Auto shows only browsable items at the root, as tabs.
             MediaIds.ROOT -> Futures.immediateFuture(
                 LibraryResult.ofItemList(listOf(folder(MediaIds.DEVICES, getString(R.string.devices))), params)
             )
 
-            MediaIds.DEVICES -> scope.future {
+            MediaIds.DEVICES, MediaIds.SUGGESTED_ROOT -> scope.future {
                 LibraryResult.ofItemList(loadTargets().map { it.toMediaItem() }, params)
             }
 
             else -> Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
         }
 
-        /** A tap on a device: switch, and fail the request so no queue is replaced. */
+        /**
+         * A tap on a device: switch. The request succeeds, so Android Auto opens the player
+         * instead of "Could not load your selection"; both players ignore the item itself,
+         * so no queue is replaced. switchTo marks itself busy before this returns, which
+         * keeps the play that follows from starting a second switch.
+         */
         override fun onSetMediaItems(
             mediaSession: MediaSession,
             controller: MediaSession.ControllerInfo,
@@ -224,7 +272,9 @@ class SwitcherService : MediaLibraryService() {
             startPositionMs: Long,
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
             mediaItems.firstOrNull()?.mediaId?.let { id -> scope.launch { switchTo(id) } }
-            return Futures.immediateFailedFuture(UnsupportedOperationException("switching, not queueing"))
+            return Futures.immediateFuture(
+                MediaSession.MediaItemsWithStartPosition(mediaItems, startIndex.coerceAtLeast(0), startPositionMs)
+            )
         }
 
         override fun onAddMediaItems(
@@ -247,5 +297,6 @@ class SwitcherService : MediaLibraryService() {
     companion object {
         private const val TAG = "Switcher"
         private const val KEY_LAST_MOD = "last_mod"
+        private const val TRANSFER_CHECK_MS = 6_000L
     }
 }

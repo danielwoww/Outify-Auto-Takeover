@@ -36,8 +36,19 @@ class DevicesTest {
     fun `folds mod devices into the mods and lists the other devices after them`() {
         val targets = buildTargets(listOf(karaoke, nightcore), karaoke, parseRoster(json))
 
-        assertEquals(listOf("Outify Karaoke", "Outify Nightcore", "Pixel"), targets.map { it.title })
+        assertEquals(listOf("Outify Karaoke", "Outify Nightcore", "Pixel", "TV"), targets.map { it.title })
         assertTrue(targets[2] is Target.OfDevice)
+        assertTrue((targets[3] as Target.OfDevice).device.isRestricted)
+    }
+
+    @Test
+    fun `labels this phone's Spotify app and lists it right after the mods`() {
+        val roster = parseRoster(json.replace("\"name\":\"TV\",\"type\":\"TV\"", "\"name\":\"TV\",\"type\":\"TV\"")
+            .replace("\"is_restricted\":true,\"name\":\"TV\"", "\"is_restricted\":false,\"name\":\"TV\""))
+        val targets = buildTargets(listOf(karaoke, nightcore), karaoke, roster, phoneName = "pixel")
+
+        assertEquals(listOf("Outify Karaoke", "Outify Nightcore", THIS_PHONE_TITLE, "TV"), targets.map { it.title })
+        assertTrue((targets[2] as Target.OfDevice).isThisPhone)
     }
 
     @Test

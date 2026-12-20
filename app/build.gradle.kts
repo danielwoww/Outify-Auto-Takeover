@@ -11,8 +11,8 @@ android {
         applicationId = "io.github.danielwoww.outify.switcher"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 6
+        versionName = "1.0.5"
     }
 
     // Release signing comes from the environment, like the Outify mods:
