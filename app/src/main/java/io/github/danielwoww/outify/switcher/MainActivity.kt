@@ -20,7 +20,7 @@ import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.launch
 
 /**
- * Status page, plus the same Devices list Android Auto shows. It browses this
+ * Status page, plus the same Devices and Playlists lists Android Auto shows. It browses this
  * app's own [SwitcherService], so tapping a device here takes the same path as in the car.
  */
 @UnstableApi
@@ -83,9 +83,12 @@ class MainActivity : Activity() {
         val browser = browser ?: return
         list.removeAllViews()
         list.addView(TextView(this).apply { text = getString(R.string.loading) })
-        val result = browser.getChildren(MediaIds.DEVICES, 0, 100, null).await()
+        val devices = browser.getChildren(MediaIds.DEVICES, 0, 100, null).await()
         list.removeAllViews()
-        result.value.orEmpty().forEach { item -> list.addView(deviceButton(item)) }
+        devices.value.orEmpty().forEach { item -> list.addView(deviceButton(item)) }
+        list.addView(TextView(this).apply { text = "\n" + getString(R.string.playlists); textSize = 18f })
+        val playlists = browser.getChildren(MediaIds.PLAYLISTS, 0, 500, null).await()
+        playlists.value.orEmpty().forEach { item -> list.addView(deviceButton(item)) }
     }
 
     private fun deviceButton(item: MediaItem) = Button(this).apply {
@@ -93,7 +96,7 @@ class MainActivity : Activity() {
         text = "${item.mediaMetadata.title}\n${item.mediaMetadata.subtitle ?: ""}"
         setOnClickListener {
             // Android Auto's tap ("play from media id") reaches the service as a set-media-item
-            // request. No play() here: the service fails the request on purpose, as in the car.
+            // request; the service switches (or starts the playlist) and ignores the item itself.
             browser?.setMediaItem(item)
             scope.launch {
                 delay(1_000)

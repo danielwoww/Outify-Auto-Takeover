@@ -14,7 +14,17 @@ object Protocol {
     /** Arg [ARG_DEVICE_ID]: the mod moves playback to that Connect device. */
     const val TRANSFER_TO = "outify.switcher.TRANSFER_TO"
 
+    /** Result extra [EXTRA_PLAYLISTS_JSON]: `[{uri, name, image}]`. Mods from 2026-12-20 on. */
+    const val GET_PLAYLISTS = "outify.switcher.GET_PLAYLISTS"
+
+    /** Arg [ARG_CONTEXT_URI]: the mod plays that playlist (or [LIKED_URI]) itself. */
+    const val PLAY_CONTEXT = "outify.switcher.PLAY_CONTEXT"
+
+    const val LIKED_URI = "outify:liked"
+
     const val ARG_DEVICE_ID = "device_id"
+    const val ARG_CONTEXT_URI = "context_uri"
+    const val EXTRA_PLAYLISTS_JSON = "playlists_json"
     const val EXTRA_RESULT = "result"
     const val EXTRA_DEVICES_JSON = "devices_json"
     const val EXTRA_ERROR = "error"

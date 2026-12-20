@@ -102,6 +102,23 @@ private fun ConnectDevice.isPhone(phoneName: String?) =
     !phoneName.isNullOrBlank() && type.equals("Smartphone", ignoreCase = true) &&
         name.trim().equals(phoneName.trim(), ignoreCase = true)
 
+/** A playlist in the mod's library; [image] is a cover URL. */
+data class LibraryPlaylist(val uri: String, val name: String, val image: String?)
+
+/** Parses the mods' `GET_PLAYLISTS` JSON, skipping entries without a uri. */
+fun parsePlaylists(json: String): List<LibraryPlaylist> {
+    val array = org.json.JSONArray(json)
+    return (0 until array.length()).mapNotNull { i ->
+        val o = array.getJSONObject(i)
+        val uri = o.optString("uri").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        LibraryPlaylist(
+            uri = uri,
+            name = o.optString("name").takeIf { it.isNotBlank() } ?: uri,
+            image = o.optString("image").takeIf { it.isNotBlank() && !o.isNull("image") },
+        )
+    }
+}
+
 /** Media ids used in the browse tree. */
 object MediaIds {
     const val ROOT = "root"
@@ -109,6 +126,8 @@ object MediaIds {
 
     /** Root for Android Auto's media card ("suggested" root hint): the devices, without a tab. */
     const val SUGGESTED_ROOT = "suggested"
+    const val PLAYLISTS = "playlists"
+    private const val CONTEXT = "context:"
     private const val MOD = "mod:"
     private const val DEVICE = "device:"
 
@@ -119,4 +138,6 @@ object MediaIds {
 
     fun modPackage(mediaId: String) = mediaId.takeIf { it.startsWith(MOD) }?.removePrefix(MOD)
     fun deviceId(mediaId: String) = mediaId.takeIf { it.startsWith(DEVICE) }?.removePrefix(DEVICE)
+    fun ofContext(uri: String) = CONTEXT + uri
+    fun contextUri(mediaId: String) = mediaId.takeIf { it.startsWith(CONTEXT) }?.removePrefix(CONTEXT)
 }

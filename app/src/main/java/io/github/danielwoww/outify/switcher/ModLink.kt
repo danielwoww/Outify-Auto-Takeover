@@ -60,6 +60,10 @@ class ModLink private constructor(val mod: Mod, val controller: MediaController)
     val supportsSwitcher: Boolean
         get() = controller.isSessionCommandAvailable(SessionCommand(Protocol.TAKE_OVER, Bundle.EMPTY))
 
+    /** Whether this mod accepts [action] from us (newer commands need a newer mod). */
+    fun supports(action: String): Boolean =
+        controller.isSessionCommandAvailable(SessionCommand(action, Bundle.EMPTY))
+
     fun release() = controller.release()
 
     companion object {

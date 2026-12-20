@@ -2,6 +2,10 @@
 <resources>
     <string name="app_name">Outify Switch</string>
     <string name="devices">Devices</string>
+    <string name="playlists">Playlists</string>
+    <string name="liked_songs">Liked Songs</string>
+    <string name="status_starting">Starting…</string>
+    <string name="error_mod_no_playlists">%1$s needs an update to show playlists</string>
     <string name="pick_device">Pick a device under Devices</string>
     <string name="status_playing_here">Playing here</string>
     <string name="status_switching">Switching…</string>
