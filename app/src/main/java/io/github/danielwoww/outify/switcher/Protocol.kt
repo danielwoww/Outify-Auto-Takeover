@@ -18,6 +18,11 @@ object Protocol {
     const val GET_PLAYLISTS = "outify.switcher.GET_PLAYLISTS"
 
     /** Arg [ARG_CONTEXT_URI]: the mod plays that playlist (or [LIKED_URI]) itself. */
+    /** Result extra [EXTRA_RECENT_JSON]: recently played playlists and albums, `[{uri, name, image}]`. */
+    const val GET_RECENT = "outify.switcher.GET_RECENT"
+
+    const val EXTRA_RECENT_JSON = "recent_json"
+
     const val PLAY_CONTEXT = "outify.switcher.PLAY_CONTEXT"
 
     const val LIKED_URI = "outify:liked"

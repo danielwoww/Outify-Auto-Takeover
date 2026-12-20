@@ -96,7 +96,7 @@ class SwitcherService : MediaLibraryService() {
             throw IllegalStateException(getString(R.string.error_mod_outdated, mod.label))
         }
         val old = link
-        session.player = MirrorPlayer(fresh.controller)
+        session.player = MirrorPlayer(fresh.controller, mod.label)
         link = fresh
         old?.release()
         fresh
@@ -126,6 +126,28 @@ class SwitcherService : MediaLibraryService() {
         link.send(Protocol.GET_DEVICES).getOrThrow().getString(Protocol.EXTRA_DEVICES_JSON)?.let(::parseRoster)
     }.onFailure { Log.w(TAG, "device list failed", it) }.getOrNull()
 
+    /** The last recently played list, so the side panel shows it at once; refreshed on every load. */
+    @Volatile private var recentCache: List<LibraryPlaylist>? = null
+
+    /**
+     * Spotify's recently played playlists and albums, from the last used mod, for the
+     * Devices tab (the one the side panel shows). Empty when the mod is too old or slow.
+     */
+    private suspend fun loadRecent(): List<LibraryPlaylist> {
+        val mod = lastMod() ?: return emptyList()
+        val fresh = withTimeoutOrNull(RECENT_TIMEOUT_MS) {
+            runCatching {
+                val link = linkFor(mod)
+                if (!link.supports(Protocol.GET_RECENT)) return@runCatching emptyList()
+                link.send(Protocol.GET_RECENT).getOrThrow()
+                    .getString(Protocol.EXTRA_RECENT_JSON)?.let(::parsePlaylists).orEmpty()
+            }.onFailure { Log.w(TAG, "recent from ${mod.packageName} failed", it) }.getOrNull()
+        }
+        if (fresh != null) recentCache = fresh.take(RECENT_COUNT)
+        Log.i(TAG, "recent from ${mod.packageName}: ${fresh?.size ?: "timed out"}")
+        return recentCache.orEmpty()
+    }
+
     /** Liked songs and the library's playlists, read from the last used mod. */
     private suspend fun loadPlaylists(): List<MediaItem> {
         val mod = lastMod() ?: return listOf(message(getString(R.string.error_no_mods)))
@@ -145,7 +167,7 @@ class SwitcherService : MediaLibraryService() {
         return (listOf(liked) + playlists).map { it.toMediaItem() }
     }
 
-    private fun LibraryPlaylist.toMediaItem(): MediaItem {
+    private fun LibraryPlaylist.toMediaItem(group: String? = null): MediaItem {
         val id = MediaIds.ofContext(uri)
         val subtitle = when {
             busyWith == id -> getString(R.string.status_starting)
@@ -162,6 +184,7 @@ class SwitcherService : MediaLibraryService() {
                     .setIsPlayable(true)
                     .setIsBrowsable(false)
                     .setMediaType(MediaMetadata.MEDIA_TYPE_PLAYLIST)
+                    .setExtras(group?.let(::groupExtras))
                     .build()
             )
             .build()
@@ -251,7 +274,10 @@ class SwitcherService : MediaLibraryService() {
         session.notifyChildrenChanged(MediaIds.PLAYLISTS, Int.MAX_VALUE, null)
     }
 
-    private fun Target.toMediaItem(): MediaItem {
+    /** Android Auto puts consecutive items with the same group title under one heading. */
+    private fun groupExtras(title: String) = Bundle().apply { putString(GROUP_TITLE_HINT, title) }
+
+    private fun Target.toMediaItem(group: String? = null): MediaItem {
         val id = MediaIds.of(this)
         val subtitle = when {
             busyWith == id -> getString(R.string.status_switching)
@@ -271,6 +297,7 @@ class SwitcherService : MediaLibraryService() {
                     .setIsPlayable(true)
                     .setIsBrowsable(false)
                     .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
+                    .setExtras(group?.let(::groupExtras))
                     .build()
             )
             .build()
@@ -331,7 +358,17 @@ class SwitcherService : MediaLibraryService() {
             }
 
             MediaIds.DEVICES, MediaIds.SUGGESTED_ROOT -> scope.future {
-                LibraryResult.ofItemList(loadTargets().map { it.toMediaItem() }, params)
+                // Devices, then the recently played playlists. Android Auto's side panel ("For you")
+                // shows only the devices from this list, whatever the order or media type.
+                val targets = loadTargets()
+                val recent = loadRecent()
+                val devicesTitle = getString(R.string.devices)
+                val recentTitle = getString(R.string.recent)
+                LibraryResult.ofItemList(
+                    targets.map { it.toMediaItem(devicesTitle.takeIf { recent.isNotEmpty() }) } +
+                        recent.map { it.toMediaItem(recentTitle) },
+                    params,
+                )
             }
 
             else -> Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
@@ -377,5 +414,8 @@ class SwitcherService : MediaLibraryService() {
         private const val TAG = "Switcher"
         private const val KEY_LAST_MOD = "last_mod"
         private const val TRANSFER_CHECK_MS = 6_000L
+        private const val RECENT_TIMEOUT_MS = 4_000L
+        private const val RECENT_COUNT = 8
+        private const val GROUP_TITLE_HINT = "android.media.browse.CONTENT_STYLE_GROUP_TITLE_HINT"
     }
 }

@@ -2,6 +2,7 @@
 <resources>
     <string name="app_name">Outify Switch</string>
     <string name="devices">Devices</string>
+    <string name="recent">Recently played</string>
     <string name="playlists">Playlists</string>
     <string name="liked_songs">Liked Songs</string>
     <string name="status_starting">Starting…</string>
