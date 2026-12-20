@@ -55,7 +55,21 @@ class IdlePlayer(
  * Spotify app or speaker when that device plays). Android Auto sees one player.
  */
 @UnstableApi
-class MirrorPlayer(player: Player) : ForwardingPlayer(player) {
+class MirrorPlayer(player: Player, private val modLabel: String) : ForwardingPlayer(player) {
+
+    /**
+     * The mod's song info, with a subtitle "Artist · Karaoke" so Android Auto shows the artist
+     * and which mod plays. Mods before karaoke.3 / nightcore.6 set a display title but no
+     * subtitle, and Android then showed no artist at all.
+     */
+    override fun getMediaMetadata(): MediaMetadata {
+        val metadata = super.getMediaMetadata()
+        val modName = modLabel.removePrefix("Outify ").trim()
+        val line = (metadata.subtitle ?: metadata.artist)?.toString()
+            ?.let { if (it.endsWith(modName)) it else "$it · $modName" }
+            ?: return metadata
+        return metadata.buildUpon().setSubtitle(line).build()
+    }
 
     // A MediaController reports false here, and MediaSession.setPlayer refuses such a player.
     // This session only relays the mod's own session to Android Auto, which is what we want.
