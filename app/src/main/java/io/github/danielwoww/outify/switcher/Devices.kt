@@ -32,8 +32,12 @@ sealed interface Target {
         override val title get() = mod.label
     }
 
-    data class OfDevice(val device: ConnectDevice) : Target {
-        override val title get() = device.name
+    /**
+     * [isThisPhone]: the Spotify app on this phone. Spotify names it after the phone
+     * ("realme GT 7") for other devices and "Android Auto" only in its own picker.
+     */
+    data class OfDevice(val device: ConnectDevice, val isThisPhone: Boolean = false) : Target {
+        override val title get() = if (isThisPhone) THIS_PHONE_TITLE else device.name
     }
 }
 
@@ -68,9 +72,10 @@ fun parseRoster(json: String): Roster {
  * Mods first (they can be woken even when they are not in the roster), then the
  * other Connect devices. A roster entry that is a mod's own device is folded into
  * that mod: the asking mod's device by id, the others by their app name, which is
- * also their default Connect device name.
+ * also their default Connect device name. Devices Spotify restricts stay in the list,
+ * last, so a device never silently goes missing; their item says why a switch may fail.
  */
-fun buildTargets(mods: List<Mod>, askedMod: Mod?, roster: Roster?): List<Target> {
+fun buildTargets(mods: List<Mod>, askedMod: Mod?, roster: Roster?, phoneName: String? = null): List<Target> {
     val activeId = roster?.activeDeviceId ?: roster?.devices?.firstOrNull { it.isActive }?.id
     val modDeviceIds = mutableMapOf<String, String>() // device id -> mod package
     roster?.devices?.forEach { device ->
@@ -84,15 +89,26 @@ fun buildTargets(mods: List<Mod>, askedMod: Mod?, roster: Roster?): List<Target>
 
     val modTargets = mods.map { Target.OfMod(it, isActive = it.packageName == activeModPackage) }
     val deviceTargets = roster?.devices.orEmpty()
-        .filter { it.id !in modDeviceIds && !it.isRestricted }
-        .map { Target.OfDevice(it) }
+        .filter { it.id !in modDeviceIds }
+        .map { Target.OfDevice(it, isThisPhone = it.isPhone(phoneName)) }
+        .sortedWith(compareBy({ it.device.isRestricted }, { !it.isThisPhone }))
     return modTargets + deviceTargets
 }
+
+const val THIS_PHONE_TITLE = "Spotify app (this phone)"
+
+/** The Spotify app registers under the phone's device name (Settings.Global.DEVICE_NAME). */
+private fun ConnectDevice.isPhone(phoneName: String?) =
+    !phoneName.isNullOrBlank() && type.equals("Smartphone", ignoreCase = true) &&
+        name.trim().equals(phoneName.trim(), ignoreCase = true)
 
 /** Media ids used in the browse tree. */
 object MediaIds {
     const val ROOT = "root"
     const val DEVICES = "devices"
+
+    /** Root for Android Auto's media card ("suggested" root hint): the devices, without a tab. */
+    const val SUGGESTED_ROOT = "suggested"
     private const val MOD = "mod:"
     private const val DEVICE = "device:"
 

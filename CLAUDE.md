@@ -31,7 +31,14 @@ c767a10 Nightcore branch); upstream librespot-org and iTomKo/librespot still hav
 done after 0.9 s (was 6.6 s) when running, 2.9 s (was ~9 s) when closed.
 Native libs: see the build notes in memory (cargo ndk needs real ASCII copies of rustup and the NDK, `C:\rustup-real`, `C:\ndk-ascii`).
 
-**Not yet tried in Android Auto.**
+**Tried in Android Auto on 2026-12-20 (car head unit via ZLINK, AA 18.2), 1.0.1–1.0.5:**
+- AA only shows a sideloaded app in its launcher with AA developer setting *Unknown sources* on (it still lists the package under Version info).
+- The split-screen media card shows the first root tab (Devices); AA never sent the `suggested` root hint (the `SUGGESTED_ROOT` path is kept but unused).
+- A failed `onSetMediaItems` future made AA show "Could not load your selection": it now succeeds, and the players ignore the item.
+- The phone's Spotify app is in the roster under the phone's name ("realme GT 7"); Spotify calls it "Android Auto" only in its own picker. Shown as "Spotify app (this phone)".
+- Open: a transfer to the phone's Spotify app did nothing (no log then); 1.0.5 checks for 6 s that the target became active and logs the result.
+- Open: AA's player list shows Outify Karaoke, Outify Nightcore and Spotify next to Outify Switch (the mods' sessions stay active while paused). Needs a mod-side fix.
+- With nothing playing, a transfer is skipped (librespot can't transfer an empty session).
 
 ## How it works
 **This app, Outify Switch** (`io.github.danielwoww.outify.switcher`, about 4 MB, no Spotify code or login of its own):
