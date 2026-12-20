@@ -140,6 +140,7 @@ class SwitcherService : MediaLibraryService() {
             Log.w(TAG, "playlists from ${mod.packageName} failed", e)
             return listOf(message(e.message ?: e.javaClass.simpleName))
         }
+        Log.i(TAG, "playlists from ${mod.packageName}: ${playlists.size}, ${playlists.count { it.image != null }} with covers")
         val liked = LibraryPlaylist(Protocol.LIKED_URI, getString(R.string.liked_songs), null)
         return (listOf(liked) + playlists).map { it.toMediaItem() }
     }
