@@ -38,8 +38,15 @@
                 <action android:name="android.media.browse.MediaBrowserService" />
             </intent-filter>
         </service>
+        <!-- Playlist covers for Android Auto, which only loads content:// artwork. -->
+        <provider
+            android:name=".ArtProvider"
+            android:authorities="${applicationId}.art"
+            android:exported="true" />
     </application>
 
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- Downloads playlist covers from Spotify's image host (ArtProvider). -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
 </manifest>

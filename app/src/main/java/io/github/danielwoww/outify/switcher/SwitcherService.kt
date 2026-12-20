@@ -126,6 +126,59 @@ class SwitcherService : MediaLibraryService() {
         link.send(Protocol.GET_DEVICES).getOrThrow().getString(Protocol.EXTRA_DEVICES_JSON)?.let(::parseRoster)
     }.onFailure { Log.w(TAG, "device list failed", it) }.getOrNull()
 
+    /** Liked songs and the library's playlists, read from the last used mod. */
+    private suspend fun loadPlaylists(): List<MediaItem> {
+        val mod = lastMod() ?: return listOf(message(getString(R.string.error_no_mods)))
+        val playlists = try {
+            val link = linkFor(mod)
+            if (!link.supports(Protocol.GET_PLAYLISTS)) {
+                return listOf(message(getString(R.string.error_mod_no_playlists, mod.label)))
+            }
+            link.send(Protocol.GET_PLAYLISTS).getOrThrow()
+                .getString(Protocol.EXTRA_PLAYLISTS_JSON)?.let(::parsePlaylists).orEmpty()
+        } catch (e: Exception) {
+            Log.w(TAG, "playlists from ${mod.packageName} failed", e)
+            return listOf(message(e.message ?: e.javaClass.simpleName))
+        }
+        Log.i(TAG, "playlists from ${mod.packageName}: ${playlists.size}, ${playlists.count { it.image != null }} with covers")
+        val liked = LibraryPlaylist(Protocol.LIKED_URI, getString(R.string.liked_songs), null)
+        return (listOf(liked) + playlists).map { it.toMediaItem() }
+    }
+
+    private fun LibraryPlaylist.toMediaItem(): MediaItem {
+        val id = MediaIds.ofContext(uri)
+        val subtitle = when {
+            busyWith == id -> getString(R.string.status_starting)
+            errors[id] != null -> errors[id]
+            else -> null
+        }
+        return MediaItem.Builder()
+            .setMediaId(id)
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(name)
+                    .setSubtitle(subtitle)
+                    .setArtworkUri(image?.let { ArtProvider.uriFor(this@SwitcherService, it) })
+                    .setIsPlayable(true)
+                    .setIsBrowsable(false)
+                    .setMediaType(MediaMetadata.MEDIA_TYPE_PLAYLIST)
+                    .build()
+            )
+            .build()
+    }
+
+    /** A line of text in a list (an error or a hint), which does nothing when tapped. */
+    private fun message(text: String) = MediaItem.Builder()
+        .setMediaId("message:" + text.hashCode())
+        .setMediaMetadata(
+            MediaMetadata.Builder()
+                .setTitle(text)
+                .setIsPlayable(false)
+                .setIsBrowsable(false)
+                .build()
+        )
+        .build()
+
     private suspend fun switchTo(mediaId: String) {
         val mods = findMods(this)
         busyWith = mediaId
@@ -134,7 +187,22 @@ class SwitcherService : MediaLibraryService() {
         try {
             val modPackage = MediaIds.modPackage(mediaId)
             val deviceId = MediaIds.deviceId(mediaId)
+            val contextUri = MediaIds.contextUri(mediaId)
             when {
+                // A playlist plays on the last used mod, which takes playback over if needed.
+                contextUri != null -> {
+                    val mod = lastMod(mods) ?: throw IllegalStateException(getString(R.string.error_no_mods))
+                    val link = linkFor(mod)
+                    if (!link.supports(Protocol.PLAY_CONTEXT)) {
+                        throw IllegalStateException(getString(R.string.error_mod_no_playlists, mod.label))
+                    }
+                    link.send(
+                        Protocol.PLAY_CONTEXT,
+                        Bundle().apply { putString(Protocol.ARG_CONTEXT_URI, contextUri) },
+                    ).getOrThrow()
+                    Log.i(TAG, "${mod.label} plays $contextUri")
+                }
+
                 modPackage != null -> {
                     val mod = mods.firstOrNull { it.packageName == modPackage }
                         ?: throw IllegalStateException(getString(R.string.error_mod_missing))
@@ -180,6 +248,7 @@ class SwitcherService : MediaLibraryService() {
     private fun refreshList() {
         session.notifyChildrenChanged(MediaIds.DEVICES, Int.MAX_VALUE, null)
         session.notifyChildrenChanged(MediaIds.SUGGESTED_ROOT, Int.MAX_VALUE, null)
+        session.notifyChildrenChanged(MediaIds.PLAYLISTS, Int.MAX_VALUE, null)
     }
 
     private fun Target.toMediaItem(): MediaItem {
@@ -248,8 +317,18 @@ class SwitcherService : MediaLibraryService() {
         }) {
             // Android Auto shows only browsable items at the root, as tabs.
             MediaIds.ROOT -> Futures.immediateFuture(
-                LibraryResult.ofItemList(listOf(folder(MediaIds.DEVICES, getString(R.string.devices))), params)
+                LibraryResult.ofItemList(
+                    listOf(
+                        folder(MediaIds.DEVICES, getString(R.string.devices)),
+                        folder(MediaIds.PLAYLISTS, getString(R.string.playlists)),
+                    ),
+                    params,
+                )
             )
+
+            MediaIds.PLAYLISTS -> scope.future {
+                LibraryResult.ofItemList(loadPlaylists(), params)
+            }
 
             MediaIds.DEVICES, MediaIds.SUGGESTED_ROOT -> scope.future {
                 LibraryResult.ofItemList(loadTargets().map { it.toMediaItem() }, params)

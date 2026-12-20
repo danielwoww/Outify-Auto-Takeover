@@ -69,6 +69,17 @@ class DevicesTest {
     }
 
     @Test
+    fun `parses playlists and skips entries without a uri`() {
+        val playlists = parsePlaylists(
+            """[{"uri":"spotify:playlist:a","name":"Road","image":"https://i.scdn.co/image/x"},
+                {"uri":"spotify:playlist:b","name":"","image":null},{"name":"No uri"}]"""
+        )
+        assertEquals(listOf("Road", "spotify:playlist:b"), playlists.map { it.name })
+        assertNull(playlists[1].image)
+        assertEquals("spotify:playlist:a", MediaIds.contextUri(MediaIds.ofContext("spotify:playlist:a")))
+    }
+
+    @Test
     fun `media ids round trip`() {
         val mod = MediaIds.of(Target.OfMod(karaoke, false))
         assertEquals(karaoke.packageName, MediaIds.modPackage(mod))
